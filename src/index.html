@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Sylva — Primeval Forest Global Illumination</title>
+  <meta name="description" content="Walk through a pristine biodiverse old-growth forest at golden hour with C++ path-traced multi-bounce global illumination, volumetric sunbeams, planar water reflections, and spatial acoustics." />
+  <meta name="theme-color" content="#0c100c" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230c100c'/%3E%3Ccircle cx='32' cy='22' r='8' fill='%23f2c06b'/%3E%3Cpath d='M16 50 L32 20 L48 50 Z' fill='%234c8045' opacity='0.92'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./ui/styles.css" />
+</head>
+<body>
+  <main id="viewport">
+    <canvas id="world" aria-label="Interactive walkable primeval forest with real-time HDR global illumination"></canvas>
+
+    <!-- Atmospheric Loading Screen -->
+    <div class="loader-overlay" id="loader-overlay">
+      <div class="loader-card">
+        <div class="amber-dot"></div>
+        <div class="loader-title">Sylva</div>
+        <div class="loader-bar"><div class="loader-fill" id="loader-fill"></div></div>
+        <div class="loader-status" id="loader-status">Entering the old-growth grove</div>
+      </div>
+    </div>
+
+    <!-- Minimal Curated Title / Pause Overlay -->
+    <section class="menu-overlay is-hidden" id="menu-overlay" aria-label="Exploration menu">
+      <header class="menu-header">
+        <div class="menu-kicker">
+          <span class="amber-dot"></span>
+          <span>Golden Hour &middot; C++ Multi-Bounce GI &middot; HDR</span>
+        </div>
+        <h1 class="menu-title">Sylva</h1>
+        <p class="menu-subtitle">
+          Walk through a pristine old-growth forest at golden hour. Sunlight filters through centuries of fir, beech, and birch canopy onto velvet moss, sword ferns, woodland fungi, and a crystal stream.
+        </p>
+      </header>
+
+      <div class="menu-bottom">
+        <div class="menu-controls">
+          <div class="field-group">
+            <label class="field-label" for="vista-select">Starting point</label>
+            <select id="vista-select" class="vista-select" aria-label="Starting point"></select>
+          </div>
+          <button type="button" class="btn-primary" id="btn-explore">Explore</button>
+          <button type="button" class="btn-ghost" id="btn-settings">Camera &amp; GI settings</button>
+        </div>
+
+        <div class="controls-legend">
+          <span><b>WASD</b> Walk</span>
+          <span><b>Shift</b> Pace</span>
+          <span><b>C</b> Crouch</span>
+          <span><b>Mouse</b> Look</span>
+          <span><b>F</b> Lantern</span>
+          <span><b>Esc</b> Pause</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Collapsible Camera & GI Settings Drawer -->
+    <aside class="settings-drawer is-hidden" id="settings-drawer" aria-label="Camera and GI settings">
+      <div class="drawer-head">
+        <h2>Camera &amp; GI Settings</h2>
+        <button type="button" class="close-btn" id="btn-close-settings" aria-label="Close settings">&times;</button>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-meta">
+          <label for="gi-mode">Global Illumination</label>
+        </div>
+        <select id="gi-mode">
+          <option value="0" selected>Full PBR + C++ Multi-Bounce GI</option>
+          <option value="1">Direct Sun Only (No GI Bounce)</option>
+          <option value="2">C++ Path-Traced GI Bounce Only</option>
+        </select>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-meta">
+          <label for="quality-select">Graphics Quality</label>
+          <output id="quality-readout">Auto</output>
+        </div>
+        <select id="quality-select">
+          <option value="auto" selected>Auto</option>
+          <option value="compat">Compat (Lightweight)</option>
+          <option value="medium">Medium</option>
+          <option value="high">High</option>
+          <option value="ultra">Ultra (4K Shadows)</option>
+        </select>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-meta">
+          <label for="slider-exposure">Exposure</label>
+          <output id="val-exposure">0.0 EV</output>
+        </div>
+        <input type="range" id="slider-exposure" min="-0.8" max="0.8" step="0.05" value="0.0" />
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-meta">
+          <label for="slider-fov">Camera FOV</label>
+          <output id="val-fov">60&deg;</output>
+        </div>
+        <input type="range" id="slider-fov" min="50" max="82" step="1" value="60" />
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-meta">
+          <label for="slider-bodycam">Body-Cam Motion</label>
+          <output id="val-bodycam">100%</output>
+        </div>
+        <input type="range" id="slider-bodycam" min="0" max="100" step="5" value="100" />
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-meta">
+          <label for="slider-audio">Forest Acoustics</label>
+          <output id="val-audio">65%</output>
+        </div>
+        <input type="range" id="slider-audio" min="0" max="100" step="5" value="65" />
+      </div>
+
+      <div class="tech-note" id="tech-note">
+        4-bounce C++ SAH-BVH path-traced HDR lightmaps (512&sup2;) + 18,144 3D L1 SH irradiance probes &middot; real-time planar reflections &middot; ray-marched volumetric shafts &middot; AgX HDR.
+      </div>
+    </aside>
+
+    <!-- Minimal Live Exploration HUD -->
+    <div class="live-hud is-hidden" id="live-hud">
+      <div class="place-badge">
+        <span class="place-name" id="place-name">Cathedral Grove</span>
+        <span class="place-sub" id="place-sub">Towering mossy firs and sunlit fern glade</span>
+      </div>
+      <div class="crosshair" aria-hidden="true"></div>
+      <div class="live-hint" id="live-hint">WASD &middot; Walk &middot; Shift &middot; Pace &middot; C &middot; Crouch &middot; F &middot; Lantern &middot; Esc &middot; Menu</div>
+    </div>
+
+    <!-- WebGL Context Loss / Error Fallback -->
+    <div class="fallback-overlay is-hidden" id="fallback-overlay" role="alert">
+      <div class="fallback-card">
+        <h2 id="fallback-title">Graphics Interrupted</h2>
+        <p id="fallback-msg">WebGL2 context was interrupted while rendering the forest.</p>
+        <button type="button" class="btn-primary" id="btn-reload">Reload Grove</button>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

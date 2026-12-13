@@ -1,0 +1,7 @@
+node_modules/
+raw_textures/
+baker/gi_baker
+baker/scene.bin
+baker/preview*.ppm
+baker/preview*.png
+.DS_Store
