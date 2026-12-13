@@ -96,15 +96,15 @@ void main() {
       // Keep moss above water surface
       mossMask *= smoothstep(WATER_Y - 0.02, WATER_Y + 0.28, vWorldPos.y);
 
-      if (mossMask > 0.01) {
-        vec2 mUv = vWorldPos.xz * 0.75 + vWorldPos.y * 0.25;
-        vec3 mAlb = texture(uMossAlb, mUv).rgb * mix(0.85, 1.15, mossNoise);
-        vec3 mNorm = texture(uMossNorm, mUv).rgb;
-        vec3 Nm = perturbNormal(Ngeo, vWorldPos, mUv, mNorm, 0.95);
-        albedo = mix(albedo, mAlb, mossMask);
-        N = normalize(mix(N, Nm, mossMask * 0.85));
-        roughness = mix(roughness, 0.88, mossMask);
-      }
+      // Compute derivatives uniformly inside uniform uMossStrength branch (never inside per-pixel mossMask if!)
+      vec2 mUv = vWorldPos.xz * 0.75 + vWorldPos.y * 0.25;
+      vec3 mAlb = texture(uMossAlb, mUv).rgb * mix(0.85, 1.15, mossNoise);
+      vec3 mNorm = texture(uMossNorm, mUv).rgb;
+      vec3 Nm = perturbNormal(Ngeo, vWorldPos, mUv, mNorm, 0.95);
+      albedo = mix(albedo, mAlb, mossMask);
+      vec3 nBlend = mix(N, Nm, mossMask * 0.85);
+      N = nBlend * inversesqrt(max(dot(nBlend, nBlend), 1e-6));
+      roughness = mix(roughness, 0.88, mossMask);
     }
   } else {
     // Organic subtle micro-noise for sculpted 3D mushrooms & fauna
@@ -112,11 +112,13 @@ void main() {
     albedo *= mix(0.90, 1.10, n);
   }
 
-  // Wet shoreline darkening & satin water gloss
+  // Wet shoreline darkening & satin water gloss (submerged rock stays diffuse under water!)
+  float aboveWater = smoothstep(WATER_Y - 0.04, WATER_Y + 0.04, vWorldPos.y);
   float wet = saturate(1.0 - smoothstep(WATER_Y - 0.05, WATER_Y + 0.34, vWorldPos.y));
   albedo *= mix(1.0, 0.50, wet * 0.85);
-  roughness = mix(roughness, 0.14, wet * 0.85);
-  float f0 = mix(0.04, 0.06, wet);
+  float shoreRough = mix(roughness, 0.28, wet * 0.85);
+  roughness = mix(max(roughness, 0.58), shoreRough, aboveWater);
+  float f0 = mix(0.005, mix(0.04, 0.055, wet), aboveWater);
 
   // Direct Sun + Crisp 12-tap Vogel PCF Shadows
   float shadow = sampleSunShadow(vWorldPos, Ngeo);
@@ -125,7 +127,8 @@ void main() {
   // Backlit subsurface warmth for mushrooms (chanterelles, amanitas, bracket fungi)
   if (uSssStrength > 0.01 && uGIMode != 2) {
     float wrapNdl = saturate((dot(N, uSunDir) + 0.55) / 1.55);
-    float backGlow = pow(saturate(dot(-V, uSunDir + N * 0.3)), 2.5);
+    float backDot = max(saturate(dot(-V, uSunDir + N * 0.3)), 1e-4);
+    float backGlow = pow(backDot, 2.5);
     direct += albedo * uSunColor * (wrapNdl * 0.25 + backGlow * 0.65) * uSssStrength * (0.35 + 0.65 * shadow);
   }
 
@@ -138,6 +141,6 @@ void main() {
 
   vec3 color = direct + indirectDiff + indirectSpec + lantern;
   color = applyForestAtmosphere(color, vWorldPos);
-  fragColor = vec4(color, 1.0);
+  fragColor = vec4(clamp(color, vec3(0.0), vec3(24.0)), 1.0);
 }
 `;

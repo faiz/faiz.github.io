@@ -1,4 +1,11 @@
-import { GI_COMMON_GLSL } from './giCommon.js';
+import { TERRAIN_GI_COMMON_GLSL } from './giCommon.js';
+
+// Mobile-safe 4-Material Photorealistic Forest Floor Shader:
+// Strictly 13 fragment texture units total (<= 16 WebGL2 mobile/iOS Metal limit!):
+//   3 GI/shadow samplers (uTerrainGI, uTerrainBent, uShadowMap)
+// + 4 albedos (uDuffAlb, uMossAlb, uPebbleAlb, uRockAlb)
+// + 4 normals (uDuffNorm, uMossNorm, uPebbleNorm, uRockNorm)
+// + 2 ORM maps (uDuffOrm, uMossOrm); pebble & rock micro-AO/roughness/height derived cleanly from albedo+normal!
 
 export const TERRAIN_VERT = /* glsl */ `
 in vec4 aWeights;   // duff, moss, pebbles, rock
@@ -22,13 +29,13 @@ void main() {
 `;
 
 export const TERRAIN_FRAG = /* glsl */ `
-${GI_COMMON_GLSL}
+${TERRAIN_GI_COMMON_GLSL}
 
 uniform sampler2D uDuffAlb, uDuffNorm, uDuffOrm;
 uniform sampler2D uMossAlb, uMossNorm, uMossOrm;
-uniform sampler2D uPebbleAlb, uPebbleNorm, uPebbleOrm;
-uniform sampler2D uRockAlb, uRockNorm, uRockOrm;
-uniform float uClipWater; // > 0 when rendering planar reflection (clips below WATER_Y)
+uniform sampler2D uPebbleAlb, uPebbleNorm;
+uniform sampler2D uRockAlb, uRockNorm;
+uniform float uClipWater;
 
 in vec3 vWorldPos;
 in vec3 vNormal;
@@ -53,12 +60,24 @@ float causticPattern(vec2 p, float t) {
   return pow(saturate(minD * 1.45), 2.4);
 }
 
-void sampleMat(sampler2D tAlb, sampler2D tNorm, sampler2D tOrm, vec2 uv, float macroMix,
-               out vec3 alb, out vec3 nrm, out vec3 orm) {
+void sampleMatOrm(sampler2D tAlb, sampler2D tNorm, sampler2D tOrm, vec2 uv, float macroMix,
+                  out vec3 alb, out vec3 nrm, out vec3 orm) {
   vec2 uvB = mat2(0.8, -0.6, 0.6, 0.8) * (uv * 0.43) + vec2(0.37, 0.61);
   alb = mix(texture(tAlb, uv).rgb, texture(tAlb, uvB).rgb, macroMix * 0.32);
   nrm = normalize(mix(texture(tNorm, uv).rgb, texture(tNorm, uvB).rgb, macroMix * 0.25));
   orm = mix(texture(tOrm, uv).rgb, texture(tOrm, uvB).rgb, macroMix * 0.28);
+}
+
+void sampleMatDerived(sampler2D tAlb, sampler2D tNorm, vec2 uv, float macroMix, float roughMin, float roughMax,
+                      out vec3 alb, out vec3 nrm, out vec3 orm) {
+  vec2 uvB = mat2(0.8, -0.6, 0.6, 0.8) * (uv * 0.43) + vec2(0.37, 0.61);
+  alb = mix(texture(tAlb, uv).rgb, texture(tAlb, uvB).rgb, macroMix * 0.32);
+  nrm = normalize(mix(texture(tNorm, uv).rgb, texture(tNorm, uvB).rgb, macroMix * 0.25));
+  float lum = dot(alb, vec3(0.299, 0.587, 0.114));
+  float h = clamp(0.25 + lum * 1.45, 0.0, 1.0);
+  float ao = clamp(0.62 + 0.38 * h, 0.35, 1.0);
+  float rgh = mix(roughMax, roughMin, h);
+  orm = vec3(ao, rgh, h);
 }
 
 void main() {
@@ -76,10 +95,10 @@ void main() {
   vec3 pebAlb, pebN, pebO;
   vec3 rockAlb, rockN, rockO;
 
-  sampleMat(uDuffAlb, uDuffNorm, uDuffOrm, wp * 0.42, macroNoise, duffAlb, duffN, duffO);
-  sampleMat(uMossAlb, uMossNorm, uMossOrm, wp * 0.52, macroNoise, mossAlb, mossN, mossO);
-  sampleMat(uPebbleAlb, uPebbleNorm, uPebbleOrm, wp * 0.58, macroNoise, pebAlb, pebN, pebO);
-  sampleMat(uRockAlb, uRockNorm, uRockOrm, wp * 0.28, macroNoise, rockAlb, rockN, rockO);
+  sampleMatOrm(uDuffAlb, uDuffNorm, uDuffOrm, wp * 0.42, macroNoise, duffAlb, duffN, duffO);
+  sampleMatOrm(uMossAlb, uMossNorm, uMossOrm, wp * 0.52, macroNoise, mossAlb, mossN, mossO);
+  sampleMatDerived(uPebbleAlb, uPebbleNorm, wp * 0.58, macroNoise, 0.18, 0.46, pebAlb, pebN, pebO);
+  sampleMatDerived(uRockAlb, uRockNorm, wp * 0.28, macroNoise, 0.56, 0.88, rockAlb, rockN, rockO);
 
   vec4 w = vWeights;
   float depth = 0.24;
@@ -102,10 +121,13 @@ void main() {
   float ao = orm.r;
   float roughness = orm.g;
 
+  float aboveWater = smoothstep(WATER_Y - 0.04, WATER_Y + 0.04, vWorldPos.y);
   float wet = saturate(vWetTrail.x + (1.0 - smoothstep(WATER_Y - 0.05, WATER_Y + 0.36, vWorldPos.y)) * 0.75);
   albedo *= mix(1.0, 0.48, wet * 0.85);
-  roughness = mix(roughness, 0.14, wet * 0.88);
-  float f0 = mix(0.035, 0.055, wet);
+  // Damp shoreline stones have a satin sheen (r>=0.28); submerged stones under water match water IOR (no fake chrome mirror!)
+  float shoreRough = mix(roughness, 0.28, wet * 0.85);
+  roughness = mix(max(roughness, 0.60), shoreRough, aboveWater);
+  float f0 = mix(0.004, mix(0.035, 0.05, wet), aboveWater);
 
   vec3 N = perturbNormal(Ngeo, vWorldPos, wp * 0.46, mapN, mix(0.95, 0.55, wet));
 
@@ -124,7 +146,7 @@ void main() {
   float skyVis = 1.0, softSunHint = 0.5;
   vec3 giIrr = sampleTerrainGI(wp, N, skyVis, softSunHint);
   vec3 indirectDiff = (uGIMode == 1) ? (albedo * vec3(0.03, 0.04, 0.05)) : (albedo * giIrr * ao);
-  vec3 indirectSpec = evalIndirectSpec(N, V, roughness, f0, giIrr, skyVis) * ao;
+  vec3 indirectSpec = evalIndirectSpec(N, V, roughness, f0, giIrr, skyVis) * ao * mix(0.08, 1.0, aboveWater);
   vec3 lantern = evalFlashlight(vWorldPos, albedo, N, V, roughness);
 
   vec3 color = direct + indirectDiff + indirectSpec + lantern;
@@ -136,6 +158,6 @@ void main() {
   }
 
   color = applyForestAtmosphere(color, vWorldPos);
-  fragColor = vec4(color, 1.0);
+  fragColor = vec4(clamp(color, vec3(0.0), vec3(24.0)), 1.0);
 }
 `;

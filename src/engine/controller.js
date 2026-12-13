@@ -1,9 +1,9 @@
 // Realistic First-Person Body-Cam Walking Controller for Sylva:
-// - Pointer-lock mouse look + graceful click-drag fallback when pointer isn't locked
-// - Smooth WASD walking + Shift brisk pace + C crouch (inspect mushrooms, moss & ferns up close!)
-// - Authentic organic body-cam stride bob, micro camera roll on turns & steps, gentle standing breath sway
-// - Circle collision sliding against tree trunks & boulders + walkable stepping stones & nurse logs
-// - Surface material query for surface-aware spatial footsteps (duff, moss, stone, wood, water!)
+// - Desktop: Pointer-lock mouse look + click-drag fallback, WASD + Shift pace + C crouch + F lantern
+// - Mobile: Simultaneous dual-thumb controls (left virtual analog joystick + right independent touch-ID drag look + crouch toggle)
+// - Organic body-cam stride bob, micro camera roll on turns & steps, gentle standing breathing sway
+// - Circle collision sliding against tree trunks & boulders + walkable stepping stones & mossy nurse logs
+// - Surface material query for surface-aware spatial footsteps (duff, moss, stone, wood, water)
 
 import * as THREE from 'three';
 import {
@@ -38,12 +38,20 @@ export class BodyCamController {
     this.eyeHeightCrouch = 0.86;
     this.currentEyeH = this.eyeHeightStand;
 
-    this.bodyCamStrength = 1.0; // 0 = tripod smooth, 1 = natural organic body-cam feel
+    this.bodyCamStrength = 1.0;
     this.isLocked = false;
     this.isDragging = false;
     this.isActive = false;
 
     this.keys = new Set();
+    // Analog mobile touch state (simultaneous with touch look!)
+    this.touchFwd = 0;
+    this.touchRight = 0;
+    this.touchCrouch = false;
+    this._lookTouchId = null;
+    this._lookLastX = 0;
+    this._lookLastY = 0;
+
     this.stridePhase = 0;
     this.lastStepHalf = 0;
     this.camRoll = 0;
@@ -51,6 +59,22 @@ export class BodyCamController {
 
     this._bindEvents();
     this.goToVista(VISTAS[0].id);
+  }
+
+  setTouchMove(fwd, right) {
+    this.touchFwd = clamp(fwd, -1, 1);
+    this.touchRight = clamp(right, -1, 1);
+  }
+
+  setTouchCrouch(on) {
+    this.touchCrouch = !!on;
+  }
+
+  resetTouchState() {
+    this.touchFwd = 0;
+    this.touchRight = 0;
+    this._lookTouchId = null;
+    this.isDragging = false;
   }
 
   _bindEvents() {
@@ -70,7 +94,7 @@ export class BodyCamController {
 
     window.addEventListener('blur', () => {
       this.keys.clear();
-      this.isDragging = false;
+      this.resetTouchState();
     });
 
     document.addEventListener('pointerlockchange', () => {
@@ -80,9 +104,14 @@ export class BodyCamController {
 
     this.dom.addEventListener('mousedown', (e) => {
       if (!this.isActive || e.button !== 0) return;
+      const isTouch = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+      if (isTouch) return;
       this.isDragging = true;
       if (!this.isLocked && this.dom.requestPointerLock) {
-        try { this.dom.requestPointerLock(); } catch {}
+        try {
+          const res = this.dom.requestPointerLock();
+          if (res && typeof res.catch === 'function') res.catch(() => {});
+        } catch {}
       }
     });
 
@@ -98,25 +127,52 @@ export class BodyCamController {
       this.targetPitch = clamp(this.targetPitch - e.movementY * sens, -1.32, 1.36);
     });
 
-    // Mobile / touch look fallback
-    let lastTouch = null;
+    // Multi-touch look on canvas (tracks specific touch.identifier so left-thumb joystick works simultaneously!)
     this.dom.addEventListener('touchstart', (e) => {
-      if (e.touches.length === 1) lastTouch = { x: e.touches[0].clientX, y: e.touches[0].clientY };
-    }, { passive: true });
+      if (!this.isActive) return;
+      e.preventDefault();
+      if (this._lookTouchId !== null) return;
+      for (const touch of e.changedTouches) {
+        this._lookTouchId = touch.identifier;
+        this._lookLastX = touch.clientX;
+        this._lookLastY = touch.clientY;
+        break;
+      }
+    }, { passive: false });
+
     this.dom.addEventListener('touchmove', (e) => {
-      if (!this.isActive || !lastTouch || e.touches.length !== 1) return;
-      const dx = e.touches[0].clientX - lastTouch.x;
-      const dy = e.touches[0].clientY - lastTouch.y;
-      lastTouch = { x: e.touches[0].clientX, y: e.touches[0].clientY };
-      this.targetYaw -= dx * 0.0045;
-      this.targetPitch = clamp(this.targetPitch - dy * 0.0045, -1.25, 1.3);
-    }, { passive: true });
-    this.dom.addEventListener('touchend', () => { lastTouch = null; });
+      if (!this.isActive || this._lookTouchId === null) return;
+      e.preventDefault();
+      for (const touch of e.changedTouches) {
+        if (touch.identifier === this._lookTouchId) {
+          const dx = touch.clientX - this._lookLastX;
+          const dy = touch.clientY - this._lookLastY;
+          this._lookLastX = touch.clientX;
+          this._lookLastY = touch.clientY;
+          // Natural smooth touch-look sensitivity
+          this.targetYaw -= dx * 0.0052;
+          this.targetPitch = clamp(this.targetPitch - dy * 0.0046, -1.25, 1.32);
+          break;
+        }
+      }
+    }, { passive: false });
+
+    const endLookTouch = (e) => {
+      for (const touch of e.changedTouches) {
+        if (touch.identifier === this._lookTouchId) {
+          this._lookTouchId = null;
+          break;
+        }
+      }
+    };
+    this.dom.addEventListener('touchend', endLookTouch, { passive: true });
+    this.dom.addEventListener('touchcancel', endLookTouch, { passive: true });
   }
 
   requestLock() {
     this.isActive = true;
-    if (this.dom.requestPointerLock) {
+    const isTouch = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    if (!isTouch && this.dom.requestPointerLock) {
       try {
         const res = this.dom.requestPointerLock();
         if (res && typeof res.catch === 'function') res.catch(() => {});
@@ -124,12 +180,10 @@ export class BodyCamController {
     }
   }
 
-  // Computes exact walkable foot elevation including stepping stones & shallow stream wading
   getGroundInfo(x, z) {
     let h = getTerrainHeight(x, z);
     let surface = 'duff';
 
-    // Check creek stepping stones so player walks cleanly dry-footed across Moss Creek!
     for (const st of this.steppingStones) {
       const dx = (x - st.x) / (st.rx * 1.15);
       const dz = (z - st.z) / (st.rz * 1.15);
@@ -142,7 +196,6 @@ export class BodyCamController {
       }
     }
 
-    // Check mossy nurse logs (walkable if crossing over!)
     for (const log of this.logs) {
       const lx = log.end[0] - log.start[0];
       const lz = log.end[2] - log.start[2];
@@ -162,7 +215,6 @@ export class BodyCamController {
 
     if (surface === 'duff') {
       if (h < WATER_Y + 0.04) {
-        // Gentle knee-deep wading limit in Emerald Pool
         h = Math.max(h, WATER_Y - 0.58);
         surface = 'water';
       } else {
@@ -196,12 +248,10 @@ export class BodyCamController {
   update(dt, time) {
     const stepDt = Math.min(dt, 0.05);
 
-    // Smooth look damping (organic camera inertia, crisp yet weighty like a chest/body rig)
     const lookSmooth = 1.0 - Math.exp(-stepDt * (this.bodyCamStrength > 0.1 ? 18.0 : 40.0));
     this.yaw += (this.targetYaw - this.yaw) * lookSmooth;
     this.pitch += (this.targetPitch - this.pitch) * lookSmooth;
 
-    // Movement input
     let fwdInput = 0;
     let rightInput = 0;
     if (this.isActive) {
@@ -209,11 +259,19 @@ export class BodyCamController {
       if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) fwdInput -= 1;
       if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) rightInput += 1;
       if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) rightInput -= 1;
+
+      // Blend analog touch joystick cleanly with keyboard input
+      fwdInput = clamp(fwdInput + this.touchFwd, -1, 1);
+      rightInput = clamp(rightInput + this.touchRight, -1, 1);
     }
 
-    const crouching = this.isActive && this.keys.has('KeyC');
-    const brisk = this.isActive && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight')) && !crouching;
-    const maxSpeed = crouching ? 1.55 : brisk ? 4.35 : 2.55;
+    const crouching = this.isActive && (this.keys.has('KeyC') || this.touchCrouch);
+    const inputMag = Math.min(1.0, Math.hypot(fwdInput, rightInput));
+    // Full joystick tilt (> 0.88) or Shift gives smooth brisk walking pace
+    const briskKey = this.isActive && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+    const briskTouch = Math.hypot(this.touchFwd, this.touchRight) > 0.88;
+    const brisk = (briskKey || briskTouch) && !crouching;
+    const maxSpeed = crouching ? 1.55 : brisk ? 4.15 : 2.65;
 
     const sinY = Math.sin(this.yaw);
     const cosY = Math.cos(this.yaw);
@@ -221,11 +279,12 @@ export class BodyCamController {
     let wishZ = -cosY * fwdInput - sinY * rightInput;
     const wishLen = Math.hypot(wishX, wishZ);
     if (wishLen > 0.001) {
-      wishX /= wishLen;
-      wishZ /= wishLen;
+      // Preserve analog stick magnitude for slow strolling vs full stride
+      const scale = inputMag / wishLen;
+      wishX *= scale;
+      wishZ *= scale;
     }
 
-    // Smooth acceleration & friction
     const accel = wishLen > 0.001 ? 11.0 : 9.0;
     const blend = 1.0 - Math.exp(-stepDt * accel);
     this.vel.x = lerp(this.vel.x, wishX * maxSpeed, blend);
@@ -234,14 +293,12 @@ export class BodyCamController {
     let nextX = this.pos.x + this.vel.x * stepDt;
     let nextZ = this.pos.z + this.vel.z * stepDt;
 
-    // Gentle play-valley perimeter boundary
     const rad = Math.hypot(nextX, nextZ);
     if (rad > PLAY_RADIUS) {
       nextX *= PLAY_RADIUS / rad;
       nextZ *= PLAY_RADIUS / rad;
     }
 
-    // Smooth circle collision sliding against ancient trunks & large mossy boulders
     const playerR = 0.42;
     for (let iter = 0; iter < 2; iter++) {
       for (const c of this.colliders) {
@@ -263,15 +320,13 @@ export class BodyCamController {
     this.pos.z = nextZ;
     this.pos.y = lerp(this.pos.y, ground.y, 1.0 - Math.exp(-stepDt * 14.0));
 
-    // Crouch eye height smoothing
     const targetEye = crouching ? this.eyeHeightCrouch : this.eyeHeightStand;
     this.currentEyeH = lerp(this.currentEyeH, targetEye, 1.0 - Math.exp(-stepDt * 10.0));
 
-    // Stride bob & natural footstep foley trigger!
     const speed = Math.hypot(this.vel.x, this.vel.z);
     const moveFactor = clamp(speed / 2.6, 0, 1.35);
     if (speed > 0.25) {
-      const cadence = brisk ? 9.8 : crouching ? 5.6 : 7.4;
+      const cadence = brisk ? 9.6 : crouching ? 5.6 : 7.4;
       this.stridePhase += stepDt * cadence;
       const halfStep = Math.floor(this.stridePhase / Math.PI);
       if (halfStep !== this.lastStepHalf) {
@@ -280,7 +335,6 @@ export class BodyCamController {
       }
     }
 
-    // Subtle body-cam roll on yaw turn + lateral step weight transfer
     const yawRate = clamp((this.yaw - this.lastYaw) / Math.max(stepDt, 0.005), -4, 4);
     this.lastYaw = this.yaw;
     const stepRoll = Math.sin(this.stridePhase) * 0.011 * moveFactor;
@@ -292,7 +346,6 @@ export class BodyCamController {
 
   _applyCameraTransform(time, moveFactor) {
     const bc = this.bodyCamStrength;
-    // Standing gentle human breathing + organic walking heel-strike bob
     const breathY = Math.sin(time * 1.45) * 0.012 * bc;
     const breathPitch = Math.cos(time * 1.15) * 0.003 * bc;
     const bobY = (Math.abs(Math.sin(this.stridePhase)) * -0.052 + Math.sin(this.stridePhase * 2.0) * 0.012) * moveFactor * bc;

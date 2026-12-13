@@ -168,7 +168,16 @@ uniform float uThreshold;
 in vec2 vUv;
 out vec4 fragColor;
 
-vec3 thresh(vec3 c) {
+vec3 sanitizeHDR(vec3 c) {
+  return vec3(
+    (isnan(c.x) || isinf(c.x)) ? 0.0 : clamp(c.x, 0.0, 24.0),
+    (isnan(c.y) || isinf(c.y)) ? 0.0 : clamp(c.y, 0.0, 24.0),
+    (isnan(c.z) || isinf(c.z)) ? 0.0 : clamp(c.z, 0.0, 24.0)
+  );
+}
+
+vec3 thresh(vec3 raw) {
+  vec3 c = sanitizeHDR(raw);
   if (uThreshold <= 0.0) return c;
   float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
   float soft = smoothstep(uThreshold * 0.80, uThreshold * 1.6, l);
@@ -200,6 +209,14 @@ uniform float uBodyCamLens; // 0..1 subtle organic optical lens character (vigne
 
 in vec2 vUv;
 out vec4 fragColor;
+
+vec3 sanitizeHDR(vec3 c) {
+  return vec3(
+    (isnan(c.x) || isinf(c.x)) ? 0.0 : clamp(c.x, 0.0, 32.0),
+    (isnan(c.y) || isinf(c.y)) ? 0.0 : clamp(c.y, 0.0, 32.0),
+    (isnan(c.z) || isinf(c.z)) ? 0.0 : clamp(c.z, 0.0, 32.0)
+  );
+}
 
 vec3 agxDefaultContrastApprox(vec3 x) {
   vec3 x2 = x * x;
@@ -252,14 +269,15 @@ void main() {
   vec2 centered = vUv - 0.5;
   float r2 = dot(centered, centered);
 
-  vec2 caOff = centered * r2 * 0.0045 * uBodyCamLens;
+  vec2 caOff = centered * r2 * 0.0014 * uBodyCamLens;
   vec3 hdr;
   hdr.r = texture(tScene, vUv + caOff).r;
   hdr.g = texture(tScene, vUv).g;
   hdr.b = texture(tScene, vUv - caOff).b;
+  hdr = sanitizeHDR(hdr);
 
-  vec3 vol = texture(tVolumetric, vUv).rgb;
-  vec3 bloom = texture(tBloom, vUv).rgb;
+  vec3 vol = sanitizeHDR(texture(tVolumetric, vUv).rgb);
+  vec3 bloom = sanitizeHDR(texture(tBloom, vUv).rgb);
   hdr += vol + bloom * 0.22;
 
   vec3 ldr = agxTonemap(hdr * uExposure);

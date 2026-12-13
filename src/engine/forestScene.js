@@ -414,12 +414,25 @@ export async function createForestScene(renderer, bakedGI, onProgress = () => {}
   skyMesh.renderOrder = -10;
   scene.add(skyMesh);
 
-  // 2. High-Res 4-Material Sculpted Terrain Mesh (216x216 = 93,312 tris)
+  // 2. High-Res 4-Material Sculpted Terrain Mesh (216x216 = 93,312 tris, strictly 13 samplers for iOS/mobile WebGL2!)
   const terrainGeo = arraysToBufferGeometry(buildTerrainGeometry(216));
   const terrainMat = new THREE.ShaderMaterial({
     glslVersion: THREE.GLSL3,
     uniforms: {
-      ...shared,
+      uSunDir: shared.uSunDir,
+      uSunColor: shared.uSunColor,
+      uTime: shared.uTime,
+      uGIMode: shared.uGIMode,
+      uGIBoost: shared.uGIBoost,
+      uFlashlight: shared.uFlashlight,
+      uCamPos: shared.uCamPos,
+      uCamDir: shared.uCamDir,
+      uTerrainGI: shared.uTerrainGI,
+      uTerrainBent: shared.uTerrainBent,
+      uShadowMap: shared.uShadowMap,
+      uShadowMatrix: shared.uShadowMatrix,
+      uShadowTexelSize: shared.uShadowTexelSize,
+      uClipWater: shared.uClipWater,
       uDuffAlb: { value: tex.duff_albedo },
       uDuffNorm: { value: tex.duff_normal },
       uDuffOrm: { value: tex.duff_orm },
@@ -428,10 +441,8 @@ export async function createForestScene(renderer, bakedGI, onProgress = () => {}
       uMossOrm: { value: tex.moss_orm },
       uPebbleAlb: { value: tex.pebbles_albedo },
       uPebbleNorm: { value: tex.pebbles_normal },
-      uPebbleOrm: { value: tex.pebbles_orm },
       uRockAlb: { value: tex.rock_albedo },
       uRockNorm: { value: tex.rock_normal },
-      uRockOrm: { value: tex.rock_orm },
     },
     vertexShader: TERRAIN_VERT,
     fragmentShader: TERRAIN_FRAG,

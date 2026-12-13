@@ -78,26 +78,38 @@ void main() {
 
   // Real-time planar reflection lookup: reflCam has up=(0,-1,0) which rotates 180 deg -> flip BOTH x and y!
   vec2 ndc = vClipPos.xy / max(vClipPos.w, 0.0001) * 0.5 + 0.5;
-  vec2 reflUv = vec2(1.0 - ndc.x, 1.0 - ndc.y) + N.xz * 0.085;
+  vec2 reflUv = vec2(1.0 - ndc.x, 1.0 - ndc.y) + N.xz * 0.075;
   reflUv = clamp(reflUv, 0.004, 0.996);
-  vec3 planarRefl = texture(uPlanarRefl, reflUv).rgb;
+  vec3 rawRefl = texture(uPlanarRefl, reflUv).rgb;
+  vec3 planarRefl = vec3(
+    (isnan(rawRefl.x) || isinf(rawRefl.x)) ? 0.08 : max(rawRefl.x, 0.0),
+    (isnan(rawRefl.y) || isinf(rawRefl.y)) ? 0.12 : max(rawRefl.y, 0.0),
+    (isnan(rawRefl.z) || isinf(rawRefl.z)) ? 0.09 : max(rawRefl.z, 0.0)
+  );
+  // Soft HDR shoulder on planar reflection prevents double-counting the blinding sky sun disc while keeping lush canopy reflections vivid!
+  planarRefl = planarRefl / (vec3(1.0) + planarRefl * 0.52);
 
-  // Smooth physical Schlick Fresnel using calm macro normal so grazing pool reflections are pure liquid glass!
-  vec3 Nfresnel = normalize(mix(vec3(0.0, 1.0, 0.0), N, 0.35));
-  float NdotV = max(dot(Nfresnel, V), 0.001);
-  float fresnel = 0.025 + 0.975 * pow(1.0 - NdotV, 4.4);
-  fresnel = clamp(fresnel * 1.15, 0.06, 0.94);
+  // Physical Schlick Fresnel (F0=0.02 for clear water): transparent emerald looking down -> mirrored canopy at grazing angles
+  vec3 Nfresnel = normalize(mix(vec3(0.0, 1.0, 0.0), N, 0.32));
+  float NdotV = saturate(dot(Nfresnel, V));
+  float omv = max(1.0 - NdotV, 1e-4);
+  float fresnel = 0.02 + 0.98 * (omv * omv * omv * omv * omv);
+  fresnel = clamp(fresnel * 1.05, 0.04, 0.84);
 
   // Rich deep translucent emerald-jade forest pool tint
   vec3 giTint = sampleProbeGI(vWorldPos + vec3(0.0, 0.25, 0.0), vec3(0.0, 1.0, 0.0));
-  vec3 deepWaterCol = vec3(0.006, 0.036, 0.028) * (0.45 + giTint * 1.15);
+  vec3 deepWaterCol = vec3(0.010, 0.062, 0.048) * (0.55 + giTint * 1.25);
 
-  // Sparkling diamond golden sun glints on capillary ripples
+  // Delicate sparkling golden sun glints broken up by crisp capillary ripples (never a flat white disc!)
   float shadow = sampleSunShadow(vWorldPos, vec3(0.0, 1.0, 0.0));
-  vec3 H = normalize(uSunDir + V);
-  float specTight = pow(max(dot(N, H), 0.0), 640.0) * 6.5;
-  float specBroad = pow(max(dot(N, H), 0.0), 80.0) * 0.14;
-  vec3 sunGlint = uSunColor * (specTight + specBroad) * shadow * (uGIMode == 2 ? 0.0 : 1.0);
+  vec3 hRaw = uSunDir + V;
+  vec3 H = hRaw * inversesqrt(max(dot(hRaw, hRaw), 1e-6));
+  vec3 Nspec = normalize(vec3(Nraw.x * 3.4, 1.0, Nraw.z * 3.4));
+  float ndh = dot(Nspec, H);
+  float specTight = ndh > 0.01 ? pow(ndh, 850.0) * 0.28 : 0.0;
+  float specBroad = ndh > 0.01 ? pow(ndh, 85.0) * 0.032 : 0.0;
+  float specEnergy = min(specTight + specBroad, 0.20);
+  vec3 sunGlint = uSunColor * specEnergy * shadow * (uGIMode == 2 ? 0.0 : 1.0);
 
   // Delicate shoreline & cascade plunge-pool micro-foam
   float cascadeDist = length(vWorldPos.xz - vec2(-13.2, -16.6));
@@ -111,9 +123,9 @@ void main() {
   surfCol = applyForestAtmosphere(surfCol, vWorldPos);
 
   float depthAlpha = smoothstep(0.005, 0.15, vDepth);
-  float opacity = depthAlpha * clamp(mix(0.28, 0.94, fresnel) + smoothstep(0.22, 1.15, vDepth) * 0.32 + foam * 0.55, 0.0, 0.96);
+  float opacity = depthAlpha * clamp(mix(0.24, 0.88, fresnel) + smoothstep(0.20, 1.10, vDepth) * 0.34 + foam * 0.55, 0.0, 0.94);
 
-  fragColor = vec4(surfCol, opacity);
+  fragColor = vec4(clamp(surfCol, vec3(0.0), vec3(12.0)), opacity);
 }
 `;
 

@@ -26,8 +26,16 @@ export function detectSoftwareWebGL(gl) {
   }
 }
 
+export function detectMobileDevice() {
+  if (typeof window === 'undefined') return false;
+  const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+  const uaMobile = /iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent || '');
+  return !!(coarse || uaMobile || (navigator.maxTouchPoints > 1 && window.innerWidth < 1100));
+}
+
 const QUALITY_PRESETS = {
   compat: { dpr: 1.0, shadowSize: 1024, reflW: 384, reflH: 216, volScale: 0.35, volSteps: 14, reflEveryN: 2, bloomScale: 0.25 },
+  mobile: { dpr: 1.5, shadowSize: 2048, reflW: 512, reflH: 288, volScale: 0.45, volSteps: 20, reflEveryN: 1, bloomScale: 0.35 },
   medium: { dpr: 1.25, shadowSize: 2048, reflW: 640, reflH: 360, volScale: 0.5, volSteps: 22, reflEveryN: 1, bloomScale: 0.35 },
   high:   { dpr: 1.5, shadowSize: 3072, reflW: 854, reflH: 480, volScale: 0.5, volSteps: 30, reflEveryN: 1, bloomScale: 0.5 },
   ultra:  { dpr: 2.0, shadowSize: 4096, reflW: 1024, reflH: 576, volScale: 0.65, volSteps: 38, reflEveryN: 1, bloomScale: 0.5 },
@@ -51,7 +59,9 @@ export class ForestRenderer {
 
     const gl = this.renderer.getContext();
     this.isSoftware = detectSoftwareWebGL(gl);
-    this.qualityName = this.isSoftware ? 'compat' : 'high';
+    this.isMobile = detectMobileDevice();
+    this.maxFragSamplers = gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS);
+    this.qualityName = this.isSoftware ? 'compat' : this.isMobile ? 'mobile' : 'high';
     this.preset = QUALITY_PRESETS[this.qualityName];
 
     this.width = window.innerWidth;
@@ -141,7 +151,7 @@ export class ForestRenderer {
 
   setQuality(name) {
     if (name === 'auto') {
-      name = this.isSoftware ? 'compat' : 'high';
+      name = this.isSoftware ? 'compat' : this.isMobile ? 'mobile' : 'high';
     }
     if (!QUALITY_PRESETS[name]) return;
     this.qualityName = name;
