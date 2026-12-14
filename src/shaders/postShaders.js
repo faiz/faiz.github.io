@@ -24,39 +24,42 @@ void main() {
 export const SKY_FRAG = /* glsl */ `
 precision highp float;
 uniform vec3 uSunDir;
+uniform vec3 uSkyZenith;
+uniform vec3 uSkyHorizon;
+uniform vec3 uSkyMie;
+uniform vec3 uSunDiscColor;
+uniform float uSkyScale;
 in vec3 vDir;
 out vec4 fragColor;
 
 void main() {
   vec3 dir = normalize(vDir);
   float up = clamp(dir.y, 0.0, 1.0);
-  float horiz = pow(1.0 - up, 3.2);
-  vec3 zenith = vec3(0.20, 0.44, 0.90);
-  vec3 horizonCol = vec3(1.42, 0.88, 0.46);
-  vec3 sky = mix(zenith, horizonCol, horiz);
+  float horiz = pow(max(1.0 - up, 1e-4), 3.2);
+  vec3 sky = mix(uSkyZenith, uSkyHorizon, horiz);
 
-  float sunCos = max(0.0, dot(dir, uSunDir));
+  float sunCos = max(1e-4, dot(dir, uSunDir));
   float mie = pow(sunCos, 6.0) * 1.25 + pow(sunCos, 42.0) * 2.8;
-  sky += vec3(1.0, 0.66, 0.28) * mie;
+  sky += uSkyMie * mie;
 
-  // Soft sunlit cirrus wisps high above the forest canopy
+  // Soft sunlit cirrus / smoky dawn cloud wisps
   if (dir.y > 0.04) {
     vec2 cloudUv = dir.xz / (dir.y + 0.18) * 1.4;
     float w = sin(cloudUv.x * 2.1 + cos(cloudUv.y * 1.7)) * 0.5 + 0.5;
     float w2 = sin(cloudUv.x * 4.7 - cloudUv.y * 3.8) * 0.5 + 0.5;
     float cirrus = smoothstep(0.52, 0.88, w * 0.65 + w2 * 0.35) * smoothstep(0.04, 0.25, dir.y) * 0.28;
-    vec3 cloudCol = mix(vec3(0.95, 0.85, 0.78), vec3(1.65, 1.15, 0.62), pow(sunCos, 3.0));
+    vec3 cloudCol = mix(uSkyHorizon * 0.72, uSkyHorizon * 1.18, pow(sunCos, 3.0));
     sky = mix(sky, cloudCol, cirrus);
   }
 
   float sunDisc = smoothstep(0.9984, 0.9995, sunCos);
-  sky += vec3(20.0, 13.0, 5.8) * sunDisc;
+  sky += uSunDiscColor * sunDisc;
 
-  fragColor = vec4(sky * 0.95, 1.0);
+  fragColor = vec4(sky * uSkyScale, 1.0);
 }
 `;
 
-// Real-Time Ray-Marched Volumetric God Rays (sampling real 4096x4096 dappled canopy shadow map!)
+// Real-Time Ray-Marched Volumetric God Rays (sampling real high-res dappled shadow map!)
 export const VOLUMETRIC_FRAG = /* glsl */ `
 precision highp float;
 
@@ -68,6 +71,7 @@ uniform mat4 uShadowMatrix;
 uniform vec3 uCamPos;
 uniform vec3 uSunDir;
 uniform vec3 uSunColor;
+uniform vec3 uVolColor;
 uniform float uTime;
 uniform int uSteps;
 uniform float uIntensity;
@@ -106,6 +110,11 @@ float hgPhase(float cosTheta, float g) {
 }
 
 void main() {
+  if (uIntensity <= 0.001) {
+    fragColor = vec4(0.0, 0.0, 0.0, 1.0);
+    return;
+  }
+
   float rawDepth = texture(tDepth, vUv).r;
 
   // Reconstruct world-space ray & endpoint
@@ -119,8 +128,7 @@ void main() {
   vec3 rayDir = rayVec / max(length(rayVec), 0.0001);
 
   float cosTheta = dot(rayDir, uSunDir);
-  // Crisp sculpted golden shafts (tight forward Mie scattering without grey milk!)
-  float phase = mix(hgPhase(cosTheta, 0.80) * 1.15, hgPhase(cosTheta, 0.22), 0.14);
+  float phase = mix(hgPhase(cosTheta, 0.78) * 1.15, hgPhase(cosTheta, 0.22), 0.16);
 
   float jitter = ign(gl_FragCoord.xy + fract(uTime * 7.13) * 17.0);
   int steps = max(uSteps, 8);
@@ -143,7 +151,7 @@ void main() {
     }
 
     if (lit > 0.01) {
-      float heightFog = exp(-max(p.y + 0.2, 0.0) * 0.15);
+      float heightFog = exp(-max(p.y + 0.2, 0.0) * 0.14);
       float wisp = 0.55 + 0.65 * noise3(p * 0.22 + vec3(uTime * 0.04, -uTime * 0.015, uTime * 0.03));
       float density = (0.0045 + 0.0095 * heightFog) * wisp;
       scatter += transmittance * density * stepLen * lit;
@@ -151,9 +159,8 @@ void main() {
     }
   }
 
-  // Clamp peak volumetric energy so sunbeams glow rich honey-gold without blowing out white!
   scatter = min(scatter, 0.85);
-  vec3 shaftCol = uSunColor * vec3(1.12, 0.78, 0.36) * scatter * phase * uIntensity;
+  vec3 shaftCol = uSunColor * uVolColor * scatter * phase * uIntensity;
   fragColor = vec4(shaftCol, 1.0);
 }
 `;

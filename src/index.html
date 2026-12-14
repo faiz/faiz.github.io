@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <title>Sylva — Primeval Forest Global Illumination</title>
-  <meta name="description" content="Walk through a pristine biodiverse old-growth forest at golden hour with C++ path-traced multi-bounce global illumination, volumetric sunbeams, planar water reflections, and spatial acoustics." />
+  <title>Sylva &amp; Worlds — Real-Time C++ Global Illumination</title>
+  <meta name="description" content="Explore four walkable environments with C++ path-traced multi-bounce global illumination, volumetric light shafts, planar reflections, and spatial acoustics: Primeval Forest, Abandoned 1990s Mall, Empty Velvet Lounge, and London 1940." />
   <meta name="theme-color" content="#0c100c" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230c100c'/%3E%3Ccircle cx='32' cy='22' r='8' fill='%23f2c06b'/%3E%3Cpath d='M16 50 L32 20 L48 50 Z' fill='%234c8045' opacity='0.92'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -14,13 +14,13 @@
 </head>
 <body>
   <main id="viewport">
-    <canvas id="world" aria-label="Interactive walkable primeval forest with real-time HDR global illumination"></canvas>
+    <canvas id="world" aria-label="Interactive walkable 3D environments with real-time C++ HDR global illumination"></canvas>
 
     <!-- Atmospheric Loading Screen -->
     <div class="loader-overlay" id="loader-overlay">
       <div class="loader-card">
         <div class="amber-dot"></div>
-        <div class="loader-title">Sylva</div>
+        <div class="loader-title" id="loader-title">Sylva</div>
         <div class="loader-bar"><div class="loader-fill" id="loader-fill"></div></div>
         <div class="loader-status" id="loader-status">Entering the old-growth grove</div>
       </div>
@@ -31,38 +31,45 @@
       <header class="menu-header">
         <div class="menu-kicker">
           <span class="amber-dot"></span>
-          <span>Golden Hour &middot; C++ Multi-Bounce GI &middot; HDR</span>
+          <span id="menu-kicker-text">Golden Hour &middot; C++ Multi-Bounce GI &middot; HDR</span>
         </div>
-        <h1 class="menu-title">Sylva</h1>
-        <p class="menu-subtitle">
+        <h1 class="menu-title" id="menu-title">Sylva</h1>
+        <p class="menu-subtitle" id="menu-subtitle">
           Walk through a pristine old-growth forest at golden hour. Sunlight filters through centuries of fir, beech, and birch canopy onto velvet moss, sword ferns, woodland fungi, and a crystal stream.
         </p>
       </header>
 
       <div class="menu-bottom">
-        <div class="menu-controls">
-          <div class="field-group">
-            <label class="field-label" for="vista-select">Starting point</label>
-            <select id="vista-select" class="vista-select" aria-label="Starting point"></select>
-          </div>
-          <div class="menu-buttons">
-            <button type="button" class="btn-primary" id="btn-explore">Explore</button>
-            <button type="button" class="btn-ghost" id="btn-settings">Camera &amp; GI settings</button>
-          </div>
+        <div class="world-picker-wrap">
+          <span class="field-label">Environment</span>
+          <div class="world-picker" id="world-picker" role="tablist" aria-label="Select 3D environment"></div>
         </div>
 
-        <div class="controls-legend desktop-only">
-          <span><b>WASD</b> Walk</span>
-          <span><b>Shift</b> Pace</span>
-          <span><b>C</b> Crouch</span>
-          <span><b>Mouse</b> Look</span>
-          <span><b>F</b> Lantern</span>
-          <span><b>Esc</b> Pause</span>
-        </div>
-        <div class="controls-legend touch-only">
-          <span><b>Left Stick</b> Walk</span>
-          <span><b>Drag</b> Look</span>
-          <span><b>Tap Buttons</b> Crouch &middot; Lantern &middot; Places</span>
+        <div class="menu-bottom-row">
+          <div class="menu-controls">
+            <div class="field-group">
+              <label class="field-label" for="vista-select">Starting point</label>
+              <select id="vista-select" class="vista-select" aria-label="Starting point"></select>
+            </div>
+            <div class="menu-buttons">
+              <button type="button" class="btn-primary" id="btn-explore">Explore</button>
+              <button type="button" class="btn-ghost" id="btn-settings">Camera &amp; GI settings</button>
+            </div>
+          </div>
+
+          <div class="controls-legend desktop-only">
+            <span><b>WASD</b> Walk</span>
+            <span><b>Shift</b> Pace</span>
+            <span><b>C</b> Crouch</span>
+            <span><b>Mouse</b> Look</span>
+            <span><b>F</b> Lantern</span>
+            <span><b>Esc</b> Pause</span>
+          </div>
+          <div class="controls-legend touch-only">
+            <span><b>Left Stick</b> Walk</span>
+            <span><b>Drag</b> Look</span>
+            <span><b>Tap Buttons</b> Crouch &middot; Lantern &middot; Places</span>
+          </div>
         </div>
       </div>
     </section>

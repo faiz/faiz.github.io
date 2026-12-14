@@ -213,10 +213,97 @@ body.is-touch .touch-only {
 
 .menu-bottom {
   display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+}
+
+.world-picker-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-width: 720px;
+}
+
+.world-picker {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.world-card {
+  appearance: none;
+  text-align: left;
+  background: rgba(12, 16, 12, 0.56);
+  border: 1px solid rgba(243, 239, 228, 0.14);
+  border-radius: 11px;
+  padding: 10px 12px;
+  min-height: 52px;
+  color: var(--ink);
+  cursor: pointer;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: border-color 0.2s ease, background 0.2s ease, transform 0.14s ease, box-shadow 0.2s ease;
+}
+
+.world-card:hover {
+  border-color: rgba(243, 239, 228, 0.34);
+  background: rgba(20, 24, 20, 0.72);
+  transform: translateY(-1px);
+}
+
+.world-card.is-active {
+  border-color: var(--card-accent, var(--amber));
+  background: rgba(18, 22, 18, 0.84);
+  box-shadow: 0 0 22px var(--card-glow, rgba(242, 192, 107, 0.28));
+}
+
+.world-card-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.world-card-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--card-accent, var(--amber));
+  box-shadow: 0 0 9px var(--card-accent, var(--amber));
+  flex-shrink: 0;
+}
+
+.world-card-name {
+  font-family: 'Cormorant Garamond', Georgia, serif;
+  font-size: 1.08rem;
+  font-weight: 600;
+  line-height: 1.05;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.world-card-tag {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.60rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: rgba(243, 239, 228, 0.66);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.menu-bottom-row {
+  display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 16px 20px;
+  gap: 14px 20px;
 }
 
 .menu-controls {
@@ -322,6 +409,18 @@ body.is-touch .touch-only {
 .controls-legend b {
   color: var(--ink);
   font-weight: 500;
+}
+
+.controls-legend.touch-only {
+  display: none;
+}
+
+body.is-touch .controls-legend.desktop-only {
+  display: none;
+}
+
+body.is-touch .controls-legend.touch-only {
+  display: flex;
 }
 
 /* Camera & GI Settings Drawer */
@@ -746,6 +845,16 @@ body.is-touch .live-hint.touch-only {
 
 /* Mobile Portrait & Small Screen Refinements */
 @media (max-width: 640px) {
+  .world-picker {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+
+  .world-card {
+    padding: 8px 10px;
+    min-height: 48px;
+  }
+
   .menu-controls {
     width: 100%;
     flex-direction: column;

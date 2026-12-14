@@ -1,8 +1,8 @@
-// Sylva — Primeval Forest Main Entrypoint
+// Multi-World Real-Time C++ Global Illumination Main Entrypoint
+// Worlds: Sylva (Primeval Forest), Meridian Galleria (Abandoned 1990s Mall), Club Velour (Empty Lounge), London 1940 (Post-Blitz Dawn)
+
 import * as THREE from 'three';
-import { VISTAS } from './world/terrainMath.js';
-import { loadBakedGI } from './engine/bakedLoader.js';
-import { createForestScene } from './engine/forestScene.js';
+import { WORLDS, getWorldMeta } from './worlds/worldRegistry.js';
 import { ForestRenderer, detectMobileDevice } from './engine/renderer.js';
 import { BodyCamController } from './engine/controller.js';
 import { ForestAcoustics } from './audio/acoustics.js';
@@ -26,12 +26,8 @@ function setupVirtualJoystick(zoneEl, baseEl, knobEl, onMove) {
     knobEl.style.transform = `translate3d(${(nx * maxRadius).toFixed(1)}px, ${(ny * maxRadius).toFixed(1)}px, 0)`;
 
     const mag = Math.hypot(nx, ny);
-    if (mag < 0.09) {
-      onMove(0, 0);
-    } else {
-      // -ny is forward walking, +nx is strafe right
-      onMove(-ny, nx);
-    }
+    if (mag < 0.09) onMove(0, 0);
+    else onMove(-ny, nx);
   }
 
   function reset() {
@@ -85,6 +81,7 @@ function setupVirtualJoystick(zoneEl, baseEl, knobEl, onMove) {
 async function boot() {
   const canvas = $('world');
   const loaderOverlay = $('loader-overlay');
+  const loaderTitle = $('loader-title');
   const loaderFill = $('loader-fill');
   const loaderStatus = $('loader-status');
   const menuOverlay = $('menu-overlay');
@@ -92,6 +89,7 @@ async function boot() {
   const liveHud = $('live-hud');
   const liveHintDesktop = $('live-hint-desktop');
   const liveHintTouch = $('live-hint-touch');
+  const worldPicker = $('world-picker');
   const vistaSelect = $('vista-select');
   const placeName = $('place-name');
   const placeSub = $('place-sub');
@@ -99,7 +97,8 @@ async function boot() {
   const fallbackTitle = $('fallback-title');
   const fallbackMsg = $('fallback-msg');
 
-  const isTouchDevice = detectMobileDevice() || window.location.search.includes('touch=1');
+  const params = new URLSearchParams(window.location.search);
+  const isTouchDevice = detectMobileDevice() || params.get('touch') === '1';
   if (isTouchDevice) document.body.classList.add('is-touch');
 
   $('btn-reload').addEventListener('click', () => window.location.reload());
@@ -109,18 +108,11 @@ async function boot() {
     loaderFill.style.width = `${Math.round(Math.min(1, Math.max(0.05, frac)) * 100)}%`;
   };
 
-  for (const v of VISTAS) {
-    const opt = document.createElement('option');
-    opt.value = v.id;
-    opt.textContent = v.name;
-    vistaSelect.appendChild(opt);
-  }
-
   let engine;
   try {
     engine = new ForestRenderer(canvas, () => {
       fallbackTitle.textContent = 'Graphics Interrupted';
-      fallbackMsg.textContent = 'The WebGL2 graphics context was lost. Reload to re-enter the grove.';
+      fallbackMsg.textContent = 'The WebGL2 graphics context was lost. Reload to re-enter.';
       fallbackOverlay.classList.remove('is-hidden');
     });
   } catch (err) {
@@ -132,9 +124,10 @@ async function boot() {
   }
 
   let baseFov = 60;
+  let exposureOffsetEV = 0.0;
+  let currentGIMode = 0;
   const camera = new THREE.PerspectiveCamera(baseFov, window.innerWidth / window.innerHeight, 0.12, 180.0);
 
-  // Portrait-aware FOV: widens vertical FOV smoothly on tall phones so view never feels like binoculars!
   function syncCameraProjection() {
     const w = window.innerWidth;
     const h = Math.max(1, window.innerHeight);
@@ -146,38 +139,28 @@ async function boot() {
   }
   syncCameraProjection();
 
-  let bakedGI, forest;
-  try {
-    bakedGI = await loadBakedGI(setProgress);
-    forest = await createForestScene(engine.renderer, bakedGI, setProgress);
-  } catch (err) {
-    console.error(err);
-    fallbackTitle.textContent = 'Asset Load Failed';
-    fallbackMsg.textContent = String(err?.message || err);
-    fallbackOverlay.classList.remove('is-hidden');
-    loaderOverlay.classList.add('is-hidden');
-    return;
-  }
-
-  setProgress('Waking the forest', 1.0);
-
   const acoustics = new ForestAcoustics();
+  let activeWorld = null;
+  let activeMeta = getWorldMeta(params.get('world') || 'sylva');
+  let switchingWorld = false;
+
   let flashlightOn = false;
   let crouchToggled = false;
   let exploring = false;
   let hintTimer = null;
+  let lastZoneId = '';
 
   const btnTouchLantern = $('btn-touch-lantern');
   const btnTouchCrouch = $('btn-touch-crouch');
 
   function setFlashlight(on) {
     flashlightOn = !!on;
-    forest.shared.uFlashlight.value = flashlightOn ? 1.0 : 0.0;
+    if (activeWorld) activeWorld.shared.uFlashlight.value = flashlightOn ? 1.0 : 0.0;
     btnTouchLantern.classList.toggle('is-active', flashlightOn);
     btnTouchLantern.setAttribute('aria-pressed', String(flashlightOn));
   }
 
-  const controller = new BodyCamController(camera, canvas, forest.layout, {
+  const controller = new BodyCamController(camera, canvas, null, {
     onFootstep: (surface, intensity) => acoustics.playFootstep(surface, intensity),
     onToggleFlashlight: () => setFlashlight(!flashlightOn),
     onPointerLockChange: (locked) => {
@@ -211,6 +194,71 @@ async function boot() {
     setFlashlight(!flashlightOn);
   });
 
+  function updateNearestZone() {
+    const vistas = activeMeta.vistas;
+    let best = vistas[0];
+    let bestD = Infinity;
+    for (const v of vistas) {
+      const dy = v.startY !== undefined ? (controller.pos.y - v.startY) * 2.5 : 0;
+      const d = Math.hypot(controller.pos.x - v.pos[0], controller.pos.z - v.pos[1], dy);
+      if (d < bestD) { bestD = d; best = v; }
+    }
+    if (best.id !== lastZoneId) {
+      lastZoneId = best.id;
+      placeName.textContent = best.name;
+      placeSub.textContent = best.subtitle;
+    }
+  }
+
+  function applyWorldMetadataUI(meta) {
+    document.documentElement.style.setProperty('--amber', meta.accent);
+    $('menu-kicker-text').textContent = meta.kicker;
+    $('menu-title').textContent = meta.title;
+    $('menu-subtitle').textContent = meta.subtitle;
+    $('tech-note').textContent = meta.techNote;
+    loaderTitle.textContent = meta.title;
+    document.title = `${meta.title} — Real-Time C++ Global Illumination`;
+
+    // Rebuild vista dropdown for active world
+    vistaSelect.innerHTML = '';
+    for (const v of meta.vistas) {
+      const opt = document.createElement('option');
+      opt.value = v.id;
+      opt.textContent = v.name;
+      vistaSelect.appendChild(opt);
+    }
+
+    // Highlight active world card
+    for (const btn of worldPicker.querySelectorAll('.world-card')) {
+      const isAct = btn.dataset.world === meta.id;
+      btn.classList.toggle('is-active', isAct);
+      btn.setAttribute('aria-selected', String(isAct));
+    }
+  }
+
+  // Build 4-world Environment Switcher cards
+  for (const w of WORLDS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'world-card';
+    btn.dataset.world = w.id;
+    btn.setAttribute('role', 'tab');
+    btn.style.setProperty('--card-accent', w.accent);
+    btn.style.setProperty('--card-glow', w.accentGlow);
+    btn.innerHTML = `
+      <span class="world-card-top">
+        <span class="world-card-dot"></span>
+        <span class="world-card-name">${w.shortName}</span>
+      </span>
+      <span class="world-card-tag">${w.tag}</span>
+    `;
+    btn.addEventListener('click', () => {
+      if (w.id === activeMeta.id || switchingWorld) return;
+      switchWorld(w.id, true);
+    });
+    worldPicker.appendChild(btn);
+  }
+
   function openMenu() {
     exploring = false;
     controller.isActive = false;
@@ -241,24 +289,68 @@ async function boot() {
     if (lockPointer && !isTouchDevice) controller.requestLock();
   }
 
-  let lastZoneId = '';
-  function updateNearestZone() {
-    let best = VISTAS[0];
-    let bestD = Infinity;
-    for (const v of VISTAS) {
-      const d = Math.hypot(controller.pos.x - v.pos[0], controller.pos.z - v.pos[1]);
-      if (d < bestD) { bestD = d; best = v; }
+  let paused = params.get('capture') === '1';
+  let simTime = 0;
+
+  async function switchWorld(worldId, updateUrl = false, initialVista = null) {
+    const meta = getWorldMeta(worldId);
+    switchingWorld = true;
+    applyWorldMetadataUI(meta);
+    loaderOverlay.classList.remove('is-hidden');
+    setProgress(`Entering ${meta.title}`, 0.08);
+
+    const prevWorld = activeWorld;
+    activeWorld = null;
+    if (prevWorld?.dispose) {
+      try { prevWorld.dispose(); } catch {}
     }
-    if (best.id !== lastZoneId) {
-      lastZoneId = best.id;
-      placeName.textContent = best.name;
-      placeSub.textContent = best.subtitle;
+
+    try {
+      const loaded = await meta.load(engine.renderer, setProgress);
+      activeMeta = meta;
+      activeWorld = loaded;
+      activeWorld.shared.uGIMode.value = currentGIMode;
+      activeWorld.shared.uFlashlight.value = flashlightOn ? 1.0 : 0.0;
+
+      engine.configureWorld(activeWorld, exposureOffsetEV);
+      controller.setWorld(activeWorld, meta.vistas);
+      acoustics.setEnvironment(meta.id);
+
+      const targetVista = (initialVista && meta.vistas.some((v) => v.id === initialVista))
+        ? initialVista
+        : meta.vistas[0].id;
+      vistaSelect.value = targetVista;
+      lastZoneId = '';
+      controller.goToVista(targetVista);
+      updateNearestZone();
+
+      if (updateUrl && window.history?.replaceState) {
+        const u = new URL(window.location.href);
+        u.searchParams.set('world', meta.id);
+        u.searchParams.delete('vista');
+        window.history.replaceState({}, '', u.toString());
+      }
+
+      setProgress('Ready', 1.0);
+      controller.update(0.016, simTime);
+      engine.render(activeWorld, camera, simTime, 0.016);
+      $('btn-explore').textContent = 'Explore';
+      loaderOverlay.classList.add('is-hidden');
+    } catch (err) {
+      console.error(err);
+      fallbackTitle.textContent = 'Asset Load Failed';
+      fallbackMsg.textContent = String(err?.message || err);
+      fallbackOverlay.classList.remove('is-hidden');
+      loaderOverlay.classList.add('is-hidden');
+    } finally {
+      switchingWorld = false;
     }
   }
 
   vistaSelect.addEventListener('change', () => {
     controller.goToVista(vistaSelect.value);
     updateNearestZone();
+    if (paused && activeWorld) engine.render(activeWorld, camera, simTime, 0.016);
   });
 
   $('btn-explore').addEventListener('click', () => startExplore(true));
@@ -272,8 +364,9 @@ async function boot() {
 
   $('btn-next-vista').addEventListener('click', (e) => {
     e.stopPropagation();
-    const curIdx = Math.max(0, VISTAS.findIndex((v) => v.id === (lastZoneId || vistaSelect.value)));
-    const next = VISTAS[(curIdx + 1) % VISTAS.length];
+    const vistas = activeMeta.vistas;
+    const curIdx = Math.max(0, vistas.findIndex((v) => v.id === (lastZoneId || vistaSelect.value)));
+    const next = vistas[(curIdx + 1) % vistas.length];
     vistaSelect.value = next.id;
     controller.goToVista(next.id);
     updateNearestZone();
@@ -285,16 +378,18 @@ async function boot() {
     }
     if (exploring && e.code.startsWith('Digit')) {
       const idx = parseInt(e.code.slice(5), 10) - 1;
-      if (idx >= 0 && idx < VISTAS.length) {
-        vistaSelect.value = VISTAS[idx].id;
-        controller.goToVista(VISTAS[idx].id);
+      const vistas = activeMeta.vistas;
+      if (idx >= 0 && idx < vistas.length) {
+        vistaSelect.value = vistas[idx].id;
+        controller.goToVista(vistas[idx].id);
         updateNearestZone();
       }
     }
   });
 
   $('gi-mode').addEventListener('change', (e) => {
-    forest.shared.uGIMode.value = parseInt(e.target.value, 10);
+    currentGIMode = parseInt(e.target.value, 10);
+    if (activeWorld) activeWorld.shared.uGIMode.value = currentGIMode;
   });
 
   $('quality-select').addEventListener('change', (e) => {
@@ -304,9 +399,10 @@ async function boot() {
   $('quality-readout').textContent = engine.qualityName;
 
   $('slider-exposure').addEventListener('input', (e) => {
-    const ev = parseFloat(e.target.value);
-    engine.exposureBase = 0.96 * Math.pow(2.0, ev);
-    $('val-exposure').textContent = `${ev >= 0 ? '+' : ''}${ev.toFixed(2)} EV`;
+    exposureOffsetEV = parseFloat(e.target.value);
+    const base = engine.worldExposureBase || 0.96;
+    engine.exposureBase = base * Math.pow(2.0, exposureOffsetEV);
+    $('val-exposure').textContent = `${exposureOffsetEV >= 0 ? '+' : ''}${exposureOffsetEV.toFixed(2)} EV`;
   });
 
   $('slider-fov').addEventListener('input', (e) => {
@@ -333,15 +429,9 @@ async function boot() {
     engine.resize(window.innerWidth, window.innerHeight);
   });
 
-  const params = new URLSearchParams(window.location.search);
-  const initVista = params.get('vista');
-  if (initVista && VISTAS.some((v) => v.id === initVista)) {
-    vistaSelect.value = initVista;
-    controller.goToVista(initVista);
-  }
   const initGI = params.get('gimode');
   if (initGI !== null && ['0', '1', '2'].includes(initGI)) {
-    forest.shared.uGIMode.value = parseInt(initGI, 10);
+    currentGIMode = parseInt(initGI, 10);
     $('gi-mode').value = initGI;
   }
   const initQuality = params.get('quality');
@@ -351,17 +441,18 @@ async function boot() {
     $('quality-readout').textContent = engine.qualityName;
   }
 
-  let paused = params.get('capture') === '1';
-  let simTime = 0;
-
   window.__sylva = {
+    loadWorld: async (id, vistaId = null) => {
+      await switchWorld(id, false, vistaId);
+    },
     goToVista: (id) => {
       vistaSelect.value = id;
       controller.goToVista(id);
       updateNearestZone();
     },
     setGIMode: (m) => {
-      forest.shared.uGIMode.value = m;
+      currentGIMode = m;
+      if (activeWorld) activeWorld.shared.uGIMode.value = m;
       $('gi-mode').value = String(m);
     },
     hideUI: () => {
@@ -373,12 +464,13 @@ async function boot() {
     showMenu: () => openMenu(),
     setPaused: (v) => { paused = !!v; },
     renderNow: (tOverride = null) => {
+      if (!activeWorld) return;
       if (tOverride !== null) simTime = tOverride;
       else simTime += 0.033;
       controller.update(0.016, simTime);
       engine.lastShadowPos.set(999, 999, 999);
       engine.frameCount = 0;
-      engine.render(forest, camera, simTime, 0.016);
+      engine.render(activeWorld, camera, simTime, 0.016);
     },
     setCrouch: (on) => setTouchCrouch(on),
     stepPhysics: (frames = 10, dt = 0.016) => {
@@ -391,17 +483,9 @@ async function boot() {
     getShaderStats: () => {
       const gl = engine.renderer.getContext();
       const samplerTypes = new Set([
-        gl.SAMPLER_2D,
-        gl.SAMPLER_3D,
-        gl.SAMPLER_CUBE,
-        gl.SAMPLER_2D_SHADOW,
-        gl.SAMPLER_2D_ARRAY,
-        gl.SAMPLER_2D_ARRAY_SHADOW,
-        gl.SAMPLER_CUBE_SHADOW,
-        gl.INT_SAMPLER_2D,
-        gl.INT_SAMPLER_3D,
-        gl.UNSIGNED_INT_SAMPLER_2D,
-        gl.UNSIGNED_INT_SAMPLER_3D,
+        gl.SAMPLER_2D, gl.SAMPLER_3D, gl.SAMPLER_CUBE, gl.SAMPLER_2D_SHADOW,
+        gl.SAMPLER_2D_ARRAY, gl.SAMPLER_2D_ARRAY_SHADOW, gl.SAMPLER_CUBE_SHADOW,
+        gl.INT_SAMPLER_2D, gl.INT_SAMPLER_3D, gl.UNSIGNED_INT_SAMPLER_2D, gl.UNSIGNED_INT_SAMPLER_3D,
       ]);
       const programs = engine.renderer.info.programs || [];
       return programs.map((p, idx) => {
@@ -413,25 +497,21 @@ async function boot() {
           const info = gl.getActiveUniform(prog, i);
           if (info && samplerTypes.has(info.type)) samplers.push(info.name);
         }
-        return {
-          idx,
-          name: p.name || `program_${idx}`,
-          linked,
-          samplerCount: samplers.length,
-          samplers,
-        };
+        return { idx, name: p.name || `program_${idx}`, linked, samplerCount: samplers.length, samplers };
       });
     },
     getInfo: () => {
       const gl = engine.renderer.getContext();
       return {
+        worldId: activeMeta.id,
+        worlds: WORLDS.map((w) => w.id),
         quality: engine.qualityName,
         isSoftware: engine.isSoftware,
         isMobile: engine.isMobile,
         isTouch: isTouchDevice,
         maxFragSamplers: gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS),
         fov: camera.fov,
-        vistas: VISTAS.map((v) => v.id),
+        vistas: activeMeta.vistas.map((v) => v.id),
         camPos: camera.position.toArray(),
         playerPos: controller.pos.toArray(),
         yaw: controller.yaw,
@@ -445,13 +525,9 @@ async function boot() {
     },
   };
 
-  updateNearestZone();
+  // Boot into requested world (?world=sylva|mall|club|london)
+  await switchWorld(activeMeta.id, false, params.get('vista'));
 
-  const startTime = performance.now();
-  controller.update(0.016, 0);
-  engine.render(forest, camera, 0, 0.016);
-
-  loaderOverlay.classList.add('is-hidden');
   if (params.get('autostart') === '1') {
     startExplore(false);
     if (params.get('clean') === '1') liveHud.classList.add('is-hidden');
@@ -459,10 +535,11 @@ async function boot() {
     menuOverlay.classList.remove('is-hidden');
   }
 
-  let prev = performance.now();
+  const startTime = performance.now();
+  let prev = startTime;
   function loop(now) {
     requestAnimationFrame(loop);
-    if (paused) return;
+    if (paused || !activeWorld || switchingWorld) return;
     const dt = Math.min((now - prev) / 1000, 0.1);
     prev = now;
     const t = (now - startTime) / 1000;
@@ -470,7 +547,7 @@ async function boot() {
     controller.update(dt, t);
     acoustics.update(controller.pos, controller.yaw, t);
     updateNearestZone();
-    engine.render(forest, camera, t, dt);
+    engine.render(activeWorld, camera, t, dt);
   }
   requestAnimationFrame(loop);
 }

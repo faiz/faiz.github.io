@@ -3,15 +3,15 @@
 
 import * as THREE from 'three';
 
-export async function loadBakedGI(onProgress = () => {}) {
+export async function loadBakedGI(onProgress = () => {}, basePath = './media/baked') {
   onProgress('Loading C++ path-traced lightmaps', 0.15);
 
   const [terrainRes, probesRes] = await Promise.all([
-    fetch('./media/baked/terrain_gi.bin'),
-    fetch('./media/baked/probes_sh.bin'),
+    fetch(`${basePath}/terrain_gi.bin`),
+    fetch(`${basePath}/probes_sh.bin`),
   ]);
-  if (!terrainRes.ok) throw new Error(`Failed to fetch terrain_gi.bin (${terrainRes.status})`);
-  if (!probesRes.ok) throw new Error(`Failed to fetch probes_sh.bin (${probesRes.status})`);
+  if (!terrainRes.ok) throw new Error(`Failed to fetch ${basePath}/terrain_gi.bin (${terrainRes.status})`);
+  if (!probesRes.ok) throw new Error(`Failed to fetch ${basePath}/probes_sh.bin (${probesRes.status})`);
 
   const [terrainBuf, probesBuf] = await Promise.all([
     terrainRes.arrayBuffer(),
@@ -61,7 +61,7 @@ export async function loadBakedGI(onProgress = () => {}) {
   terrainBentTex.flipY = false;
   terrainBentTex.needsUpdate = true;
 
-  // 2. Parse probes_sh.bin (36x14x36 L1 SH volume: 12 float16 per probe -> 4 RGBA16F Data3DTextures)
+  // 2. Parse probes_sh.bin (L1 SH volume: 12 float16 per probe -> 4 RGBA16F Data3DTextures)
   const pView = new DataView(probesBuf);
   const pMagic = pView.getUint32(0, true);
   if (pMagic !== 0x31504853) throw new Error('Invalid probes_sh.bin magic');
@@ -111,14 +111,27 @@ export async function loadBakedGI(onProgress = () => {}) {
     return tex;
   }
 
+  const probeSH0 = make3D(sh0Data);
+  const probeSHX = make3D(shXData);
+  const probeSHY = make3D(shYData);
+  const probeSHZ = make3D(shZData);
+
   return {
     terrainGITex,
     terrainBentTex,
-    probeSH0: make3D(sh0Data),
-    probeSHX: make3D(shXData),
-    probeSHY: make3D(shYData),
-    probeSHZ: make3D(shZData),
+    probeSH0,
+    probeSHX,
+    probeSHY,
+    probeSHZ,
     probeMin,
     probeMax,
+    dispose() {
+      terrainGITex.dispose();
+      terrainBentTex.dispose();
+      probeSH0.dispose();
+      probeSHX.dispose();
+      probeSHY.dispose();
+      probeSHZ.dispose();
+    },
   };
 }

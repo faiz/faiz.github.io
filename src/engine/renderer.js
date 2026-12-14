@@ -77,10 +77,13 @@ export class ForestRenderer {
     // Sun shadow orthographic camera
     this.sunCam = new THREE.OrthographicCamera(-26, 26, 26, -26, 1.0, 125.0);
     this.sunDir = new THREE.Vector3(SUN_DIR[0], SUN_DIR[1], SUN_DIR[2]).normalize();
+    this.shadowExtent = 26.0;
+    this.shadowFocusDist = 11.0;
+    this.useCanopyAdaptation = true;
     this.sunShadowMatrix = new THREE.Matrix4();
     this.lastShadowPos = new THREE.Vector3(999, 999, 999);
 
-    // Mirrored reflection camera for planar creek & Emerald Pool reflections
+    // Mirrored reflection camera for planar creek, fountain, marble & puddle reflections
     this.reflCam = new THREE.PerspectiveCamera();
 
     // Full-screen triangle/quad post-processing scene
@@ -100,6 +103,7 @@ export class ForestRenderer {
         uCamPos: { value: new THREE.Vector3() },
         uSunDir: { value: this.sunDir },
         uSunColor: { value: new THREE.Vector3(14.5, 9.0, 3.6) },
+        uVolColor: { value: new THREE.Vector3(1.12, 0.78, 0.36) },
         uTime: { value: 0 },
         uSteps: { value: this.preset.volSteps },
         uIntensity: { value: this.volumetricIntensity },
@@ -238,10 +242,26 @@ export class ForestRenderer {
     this._initTargets();
   }
 
-  _updateSunShadowMap(forest, camera) {
+  configureWorld(world, exposureOffsetEV = 0) {
+    const cfg = world.skyConfig || {};
+    if (cfg.sunDir) this.sunDir.set(cfg.sunDir[0], cfg.sunDir[1], cfg.sunDir[2]).normalize();
+    if (cfg.sunColor) this.volMat.uniforms.uSunColor.value.set(cfg.sunColor[0], cfg.sunColor[1], cfg.sunColor[2]);
+    if (cfg.volumetricColor) this.volMat.uniforms.uVolColor.value.set(cfg.volumetricColor[0], cfg.volumetricColor[1], cfg.volumetricColor[2]);
+    this.volumetricIntensity = cfg.volumetricIntensity ?? 0.45;
+    this.shadowExtent = cfg.shadowExtent ?? 26.0;
+    this.shadowFocusDist = cfg.shadowFocusDist ?? 11.0;
+    this.useCanopyAdaptation = !!cfg.useCanopyAdaptation;
+    this.worldExposureBase = cfg.exposureBase ?? 0.96;
+    this.exposureBase = this.worldExposureBase * Math.pow(2.0, exposureOffsetEV);
+    this.currentExposure = this.exposureBase;
+    this.lastShadowPos.set(999, 999, 999);
+    this.frameCount = 0;
+  }
+
+  _updateSunShadowMap(world, camera) {
     const forward = new THREE.Vector3();
     camera.getWorldDirection(forward);
-    const focus = camera.position.clone().addScaledVector(forward, 11.0);
+    const focus = camera.position.clone().addScaledVector(forward, this.shadowFocusDist);
     focus.y = Math.max(focus.y, 1.0);
 
     const moved = focus.distanceTo(this.lastShadowPos) > 0.35;
@@ -250,7 +270,7 @@ export class ForestRenderer {
     }
     this.lastShadowPos.copy(focus);
 
-    const extent = 28.0;
+    const extent = this.shadowExtent;
     this.sunCam.left = -extent;
     this.sunCam.right = extent;
     this.sunCam.top = extent;
@@ -274,43 +294,46 @@ export class ForestRenderer {
     this.sunCam.updateMatrixWorld(true);
 
     this.sunShadowMatrix.multiplyMatrices(this.sunCam.projectionMatrix, this.sunCam.matrixWorldInverse);
-    forest.shared.uShadowMatrix.value.copy(this.sunShadowMatrix);
-    forest.shared.uShadowTexelSize.value.set(1.0 / smSize, 1.0 / smSize);
+    world.shared.uShadowMatrix.value.copy(this.sunShadowMatrix);
+    world.shared.uShadowTexelSize.value.set(1.0 / smSize, 1.0 / smSize);
 
     // Eliminate WebGL2 feedback loop completely: hide ALL non-shadow-caster meshes & unbind shadowRT depth texture!
     const gl = this.renderer;
     const casterSet = new Set();
     const savedMats = [];
-    for (const item of forest.shadowCasters) {
+    for (const item of world.shadowCasters) {
       casterSet.add(item.mesh);
       savedMats.push(item.mesh.material);
       item.mesh.material = item.depthMat;
     }
     const hiddenNodes = [];
-    for (const child of forest.scene.children) {
+    for (const child of world.scene.children) {
       if (!casterSet.has(child) && child.visible) {
         child.visible = false;
         hiddenNodes.push(child);
       }
     }
-    forest.shared.uShadowMap.value = forest.dummyTex;
+    world.shared.uShadowMap.value = world.dummyTex;
 
     gl.setRenderTarget(this.shadowRT);
     gl.clear(true, true, false);
-    gl.render(forest.scene, this.sunCam);
+    gl.render(world.scene, this.sunCam);
 
-    for (let i = 0; i < forest.shadowCasters.length; i++) {
-      forest.shadowCasters[i].mesh.material = savedMats[i];
+    for (let i = 0; i < world.shadowCasters.length; i++) {
+      world.shadowCasters[i].mesh.material = savedMats[i];
     }
     for (const child of hiddenNodes) child.visible = true;
 
-    forest.shared.uShadowMap.value = this.shadowRT.depthTexture;
+    world.shared.uShadowMap.value = this.shadowRT.depthTexture;
   }
 
-  _renderPlanarReflection(forest, camera) {
+  _renderPlanarReflection(world, camera) {
+    if (!world.waterMesh) return;
     if (this.frameCount % this.preset.reflEveryN !== 0 && this.frameCount > 1) return;
 
-    // Mirror camera cleanly across horizontal plane y = WATER_Y
+    const waterY = world.waterY ?? WATER_Y;
+
+    // Mirror camera cleanly across horizontal reflection plane y = waterY
     this.reflCam.fov = camera.fov;
     this.reflCam.aspect = camera.aspect;
     this.reflCam.near = camera.near;
@@ -321,51 +344,52 @@ export class ForestRenderer {
     camera.getWorldDirection(dir);
     const target = camera.position.clone().add(dir);
 
-    this.reflCam.position.set(camera.position.x, 2.0 * WATER_Y - camera.position.y, camera.position.z);
-    const mirroredTarget = new THREE.Vector3(target.x, 2.0 * WATER_Y - target.y, target.z);
+    this.reflCam.position.set(camera.position.x, 2.0 * waterY - camera.position.y, camera.position.z);
+    const mirroredTarget = new THREE.Vector3(target.x, 2.0 * waterY - target.y, target.z);
     this.reflCam.up.set(0, -1, 0);
     this.reflCam.lookAt(mirroredTarget);
     this.reflCam.updateMatrixWorld(true);
 
-    forest.shared.uClipWater.value = 1.0;
-    forest.shared.uCamPos.value.copy(this.reflCam.position);
-    forest.shared.uPlanarRefl.value = forest.dummyTex;
-    forest.waterMesh.visible = false;
-    forest.pollenPts.visible = false;
+    world.shared.uClipWater.value = 1.0;
+    world.shared.uCamPos.value.copy(this.reflCam.position);
+    world.shared.uPlanarRefl.value = world.dummyTex;
+    world.waterMesh.visible = false;
+    if (world.pollenPts) world.pollenPts.visible = false;
 
     const gl = this.renderer;
     gl.setRenderTarget(this.planarReflRT);
     gl.clear(true, true, false);
-    gl.render(forest.scene, this.reflCam);
+    gl.render(world.scene, this.reflCam);
 
-    forest.waterMesh.visible = true;
-    forest.pollenPts.visible = true;
-    forest.shared.uClipWater.value = 0.0;
-    forest.shared.uPlanarRefl.value = this.planarReflRT.texture;
+    world.waterMesh.visible = true;
+    if (world.pollenPts) world.pollenPts.visible = true;
+    world.shared.uClipWater.value = 0.0;
+    world.shared.uPlanarRefl.value = this.planarReflRT.texture;
   }
 
-  render(forest, camera, time, dt) {
+  render(world, camera, time, dt) {
     this.frameCount++;
-    forest.shared.uTime.value = time;
-    forest.updateFauna(time);
+    world.shared.uTime.value = time;
+    if (world.update) world.update(time, dt);
+    else if (world.updateFauna) world.updateFauna(time);
 
-    // 1. Update focused high-res sun shadow map
-    this._updateSunShadowMap(forest, camera);
+    // 1. Update focused high-res sun/club shadow map
+    this._updateSunShadowMap(world, camera);
 
-    // 2. Render real-time planar water reflection pass
-    this._renderPlanarReflection(forest, camera);
+    // 2. Render real-time planar reflection pass (water / marble mirror / puddles)
+    this._renderPlanarReflection(world, camera);
 
     // 3. Render Main HDR Scene into HalfFloat target + DepthTexture
     camera.updateMatrixWorld(true);
-    forest.shared.uCamPos.value.copy(camera.position);
-    camera.getWorldDirection(forest.shared.uCamDir.value);
+    world.shared.uCamPos.value.copy(camera.position);
+    camera.getWorldDirection(world.shared.uCamDir.value);
 
     const gl = this.renderer;
     gl.setRenderTarget(this.hdrRT);
     gl.clear(true, true, false);
-    gl.render(forest.scene, camera);
+    gl.render(world.scene, camera);
 
-    // 4. Ray-Marched Volumetric Golden Sunbeams (half-res) + smooth separable blur
+    // 4. Ray-Marched Volumetric God Rays (half-res) + smooth separable blur
     this.volMat.uniforms.tDepth.value = this.hdrRT.depthTexture;
     this.volMat.uniforms.uShadowMap.value = this.shadowRT.depthTexture;
     this.volMat.uniforms.uInvProj.value.copy(camera.projectionMatrixInverse);
@@ -374,7 +398,7 @@ export class ForestRenderer {
     this.volMat.uniforms.uCamPos.value.copy(camera.position);
     this.volMat.uniforms.uTime.value = time;
     this.volMat.uniforms.uIntensity.value =
-      forest.shared.uGIMode.value === 0 ? this.volumetricIntensity : 0.0;
+      world.shared.uGIMode.value === 0 ? this.volumetricIntensity : 0.0;
 
     this.postMesh.material = this.volMat;
     gl.setRenderTarget(this.volRT);
@@ -392,8 +416,8 @@ export class ForestRenderer {
     gl.setRenderTarget(this.volRT);
     gl.render(this.postScene, this.postCam);
 
-    // 5. Separable HDR Bloom for golden canopy sunlight halation (high threshold = zero milky wash!)
-    this.blurMat.uniforms.uThreshold.value = 1.85;
+    // 5. Separable HDR Bloom (for golden canopy, club neon tubes, skylight shafts & embers!)
+    this.blurMat.uniforms.uThreshold.value = world.id === 'club' ? 1.35 : 1.85;
     this.blurMat.uniforms.tInput.value = this.hdrRT.texture;
     this.blurMat.uniforms.uDirection.value.set(1.0 / this.bloomRT1.width, 0);
     gl.setRenderTarget(this.bloomRT1);
@@ -406,9 +430,10 @@ export class ForestRenderer {
     gl.render(this.postScene, this.postCam);
 
     // 6. Smooth Eye Adaptation
-    const openness = getCanopyOpenness(camera.position.x, camera.position.z);
-    const lookSun = Math.max(0, forest.shared.uCamDir.value.dot(this.sunDir));
-    const targetExp = this.exposureBase * (1.14 - openness * 0.16 - lookSun * 0.18);
+    const openness = this.useCanopyAdaptation ? getCanopyOpenness(camera.position.x, camera.position.z) : 0.45;
+    const lookSun = Math.max(0, world.shared.uCamDir.value.dot(this.sunDir));
+    const sunDip = world.id === 'club' ? 0.0 : lookSun * 0.16;
+    const targetExp = this.exposureBase * (1.12 - openness * 0.14 - sunDip);
     const adaptRate = 1.0 - Math.exp(-Math.min(dt, 0.1) * 1.8);
     this.currentExposure += (targetExp - this.currentExposure) * adaptRate;
 

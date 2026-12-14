@@ -20,9 +20,11 @@ export class BodyCamController {
   constructor(camera, domElement, layout, callbacks = {}) {
     this.camera = camera;
     this.dom = domElement;
-    this.colliders = layout.colliders;
-    this.steppingStones = layout.steppingStones;
-    this.logs = layout.logs;
+    this.colliders = layout?.colliders || [];
+    this.steppingStones = layout?.steppingStones || [];
+    this.logs = layout?.logs || [];
+    this.navigation = null;
+    this.vistas = VISTAS;
     this.onFootstep = callbacks.onFootstep || (() => {});
     this.onPointerLockChange = callbacks.onPointerLockChange || (() => {});
     this.onToggleFlashlight = callbacks.onToggleFlashlight || (() => {});
@@ -58,7 +60,17 @@ export class BodyCamController {
     this.lastYaw = 0;
 
     this._bindEvents();
-    this.goToVista(VISTAS[0].id);
+    this.goToVista(this.vistas[0].id);
+  }
+
+  setWorld(world, vistas) {
+    this.vistas = vistas || world.vistas || VISTAS;
+    this.navigation = world.navigation || null;
+    this.colliders = world.layout?.colliders || [];
+    this.steppingStones = world.layout?.steppingStones || [];
+    this.logs = world.layout?.logs || [];
+    this.resetTouchState();
+    this.goToVista(this.vistas[0].id);
   }
 
   setTouchMove(fwd, right) {
@@ -180,7 +192,11 @@ export class BodyCamController {
     }
   }
 
-  getGroundInfo(x, z) {
+  getGroundInfo(x, z, curY = this.pos.y) {
+    if (this.navigation) {
+      return this.navigation.getGroundInfo(x, z, curY);
+    }
+
     let h = getTerrainHeight(x, z);
     let surface = 'duff';
 
@@ -228,12 +244,14 @@ export class BodyCamController {
   }
 
   goToVista(vistaId) {
-    const v = VISTAS.find((item) => item.id === vistaId) || VISTAS[0];
-    const ground = this.getGroundInfo(v.pos[0], v.pos[1]);
-    this.pos.set(v.pos[0], ground.y, v.pos[1]);
+    const v = this.vistas.find((item) => item.id === vistaId) || this.vistas[0];
+    const hintY = v.startY ?? 0;
+    const ground = this.getGroundInfo(v.pos[0], v.pos[1], hintY);
+    const startY = v.startY !== undefined ? v.startY : ground.y;
+    this.pos.set(v.pos[0], startY, v.pos[1]);
     this.vel.set(0, 0, 0);
 
-    const eyeY = ground.y + this.eyeHeightStand;
+    const eyeY = startY + this.eyeHeightStand;
     const dx = v.lookAt[0] - v.pos[0];
     const dy = v.lookAt[1] - eyeY;
     const dz = v.lookAt[2] - v.pos[1];
@@ -293,29 +311,34 @@ export class BodyCamController {
     let nextX = this.pos.x + this.vel.x * stepDt;
     let nextZ = this.pos.z + this.vel.z * stepDt;
 
-    const rad = Math.hypot(nextX, nextZ);
-    if (rad > PLAY_RADIUS) {
-      nextX *= PLAY_RADIUS / rad;
-      nextZ *= PLAY_RADIUS / rad;
-    }
-
     const playerR = 0.42;
-    for (let iter = 0; iter < 2; iter++) {
-      for (const c of this.colliders) {
-        const dx = nextX - c.x;
-        const dz = nextZ - c.z;
-        const minD = c.r + playerR;
-        const d2 = dx * dx + dz * dz;
-        if (d2 < minD * minD && d2 > 1e-6) {
-          const d = Math.sqrt(d2);
-          const push = minD - d;
-          nextX += (dx / d) * push;
-          nextZ += (dz / d) * push;
+    if (this.navigation) {
+      const resolved = this.navigation.collide(nextX, nextZ, this.pos.y, playerR);
+      nextX = resolved.x;
+      nextZ = resolved.z;
+    } else {
+      const rad = Math.hypot(nextX, nextZ);
+      if (rad > PLAY_RADIUS) {
+        nextX *= PLAY_RADIUS / rad;
+        nextZ *= PLAY_RADIUS / rad;
+      }
+      for (let iter = 0; iter < 2; iter++) {
+        for (const c of this.colliders) {
+          const dx = nextX - c.x;
+          const dz = nextZ - c.z;
+          const minD = c.r + playerR;
+          const d2 = dx * dx + dz * dz;
+          if (d2 < minD * minD && d2 > 1e-6) {
+            const d = Math.sqrt(d2);
+            const push = minD - d;
+            nextX += (dx / d) * push;
+            nextZ += (dz / d) * push;
+          }
         }
       }
     }
 
-    const ground = this.getGroundInfo(nextX, nextZ);
+    const ground = this.getGroundInfo(nextX, nextZ, this.pos.y);
     this.pos.x = nextX;
     this.pos.z = nextZ;
     this.pos.y = lerp(this.pos.y, ground.y, 1.0 - Math.exp(-stepDt * 14.0));

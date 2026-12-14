@@ -1,9 +1,12 @@
-// Sylva — Custom C++20 SAH-BVH Multi-Bounce Global Illumination Path Tracer & Lightmap/SH Probe Baker
-// Reads baker/scene.bin and outputs:
-//   1. <outDir>/terrain_gi.bin : 512x512 RGBA16F HDR multi-bounce indirect irradiance + skyVis
-//                                + 512x512 RGBA8 bent-normal dominant bounce dir + soft sun transmittance
-//   2. <outDir>/probes_sh.bin  : 36x14x36 L1 Spherical Harmonics HDR multi-bounce irradiance volume (float16)
-//   3. baker/preview_gi.ppm    : 480x270 direct+GI path-traced verification render from Cathedral Grove
+// Multi-World C++20 SAH-BVH Multi-Bounce Global Illumination Path Tracer & Lightmap/SH Probe Baker
+// Supports:
+//   - Legacy 'SYLV' scenes (Sylva forest) and V2 'SYL2' scenes (Mall, Club, London, custom worlds)
+//   - Direct sun transmittance (with translucent foliage filtering)
+//   - Emissive area-light triangles (flags & 4u) with power-weighted Next-Event Estimation (NEE)
+//   - 4-bounce Monte Carlo diffuse + translucent global illumination
+//   - Outputs <outDir>/terrain_gi.bin (HDR RGBA16F lightmap + RGBA8 bent normals)
+//             <outDir>/probes_sh.bin  (3D L1 Spherical Harmonics HDR irradiance volume)
+//             <outDir>/preview_gi.ppm (480x270 direct+GI path-traced verification render)
 
 #include <algorithm>
 #include <atomic>
@@ -47,8 +50,8 @@ inline Vec3 vmin(const Vec3& a, const Vec3& b) { return {std::min(a.x, b.x), std
 inline Vec3 vmax(const Vec3& a, const Vec3& b) { return {std::max(a.x, b.x), std::max(a.y, b.y), std::max(a.z, b.z)}; }
 inline float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
 
-// Fast IEEE-754 float32 -> float16 converter
 static uint16_t floatToHalf(float f) {
+    if (!std::isfinite(f)) f = 0.0f;
     uint32_t x;
     std::memcpy(&x, &f, 4);
     uint32_t sign = (x >> 16) & 0x8000u;
@@ -60,12 +63,11 @@ static uint16_t floatToHalf(float f) {
         uint32_t shift = uint32_t(14 - exp);
         return uint16_t(sign | (mant >> shift));
     } else if (exp >= 31) {
-        return uint16_t(sign | 0x7BFFu); // clamp to finite max half (65504)
+        return uint16_t(sign | 0x7BFFu);
     }
     return uint16_t(sign | (uint32_t(exp) << 10) | (mant >> 13));
 }
 
-// Fast PCG32 RNG
 struct Rng {
     uint64_t state;
     explicit Rng(uint64_t seed) : state(seed * 6364136223846793005ULL + 1442695040888963407ULL) {}
@@ -81,17 +83,44 @@ struct Rng {
 
 struct RawTri {
     float v0[3], v1[3], v2[3];
-    float albedo[3];
-    float transmittance;
-    uint32_t flags;
+    float albedo[3];      // Diffuse albedo (or HDR emissive radiance when flags & 4u!)
+    float transmittance;  // Foliage gap probability
+    uint32_t flags;       // bit 0: foliage, bit 1: ground/floor, bit 2: emissive area light
 };
 static_assert(sizeof(RawTri) == 56);
 
 struct Tri {
     Vec3 v0, e1, e2, n;
     Vec3 albedo;
+    float area;
     float transmittance;
     uint32_t flags;
+};
+
+struct EmissiveLight {
+    uint32_t triIdx;
+    float area;
+    float cdf;
+};
+
+struct SceneEnv {
+    float worldSize = 96.0f;
+    float waterY = -0.35f;
+    Vec3 sunDir{0.5f, 0.5f, -0.5f};
+    Vec3 sunColor{21.0f, 13.8f, 5.9f};
+    Vec3 skyZenith{0.28f, 0.56f, 1.05f};
+    Vec3 skyHorizon{1.55f, 1.04f, 0.56f};
+    Vec3 skyMie{1.0f, 0.68f, 0.30f};
+    float skyScale = 1.25f;
+    Vec3 probeMin{-41.0f, -1.2f, -41.0f};
+    Vec3 probeMax{41.0f, 22.8f, 41.0f};
+    int probeX = 36, probeY = 14, probeZ = 36;
+    Vec3 previewCam{5.4f, 2.0f, 15.6f};
+    Vec3 previewLook{-2.5f, 1.4f, 1.5f};
+    float floorClearance = 0.14f;
+    int sppFloor = 40;
+    int sppProbe = 80;
+    uint32_t envFlags = 0; // bit 0: indoor (don't clamp probes up to terrain height blindly)
 };
 
 struct AABB {
@@ -133,6 +162,8 @@ public:
     std::vector<uint32_t> triIdx;
     std::vector<Vec3> centroids;
     std::vector<BVHNode> nodes;
+    std::vector<EmissiveLight> lights;
+    float totalLightPower = 0.0f;
     uint32_t nodesUsed = 0;
 
     void build(std::vector<Tri>&& inputTris) {
@@ -140,13 +171,27 @@ public:
         uint32_t n = uint32_t(tris.size());
         triIdx.resize(n);
         centroids.resize(n);
+        lights.clear();
+        totalLightPower = 0.0f;
+
         for (uint32_t i = 0; i < n; i++) {
             triIdx[i] = i;
             const Tri& tr = tris[i];
             Vec3 v1 = tr.v0 + tr.e1;
             Vec3 v2 = tr.v0 + tr.e2;
             centroids[i] = (tr.v0 + v1 + v2) * (1.0f / 3.0f);
+            if ((tr.flags & 4u) && tr.area > 1e-6f) {
+                float lum = tr.albedo.x * 0.299f + tr.albedo.y * 0.587f + tr.albedo.z * 0.114f;
+                float power = std::max(lum, 0.05f) * tr.area;
+                totalLightPower += power;
+                lights.push_back({i, tr.area, totalLightPower});
+            }
         }
+        if (totalLightPower > 0.0f) {
+            for (auto& l : lights) l.cdf /= totalLightPower;
+            lights.back().cdf = 1.0f;
+        }
+
         nodes.resize(n * 2 + 2);
         nodesUsed = 1;
         BVHNode& root = nodes[0];
@@ -173,7 +218,6 @@ public:
         return 1e30f;
     }
 
-    // Closest hit with stochastic foliage alpha gaps (realistic dappled canopy light!)
     Hit trace(const Ray& r, Rng& rng, float maxT = 1e20f) const {
         Hit hit;
         hit.t = maxT;
@@ -200,7 +244,6 @@ public:
                     if (v < 0.0f || u + v > 1.0f) continue;
                     float t = f * dot(tr.e2, q);
                     if (t > 1e-4f && t < hit.t) {
-                        // Foliage cards have real botanical alpha gaps between leaves/needles!
                         if ((tr.flags & 1u) && tr.transmittance > 0.0f) {
                             if (rng.nextFloat() < tr.transmittance) continue;
                         }
@@ -228,7 +271,57 @@ public:
         return hit;
     }
 
-    // Shadow / Sun visibility with soft translucent foliage filtering (returns RGB transmission!)
+    // Fast visibility check for emissive area lights (skips foliage gaps & emissive self-hits)
+    bool isVisible(const Ray& r, float maxT, int ignoreTri, Rng& rng) const {
+        uint32_t stack[64];
+        int sp = 0;
+        uint32_t cur = 0;
+        if (intersectAABB(r, nodes[0].bmin, nodes[0].bmax, maxT) >= maxT) return true;
+
+        while (true) {
+            const BVHNode& node = nodes[cur];
+            if (node.triCount > 0) {
+                for (uint32_t i = 0; i < node.triCount; i++) {
+                    uint32_t idx = triIdx[node.leftFirst + i];
+                    if (int(idx) == ignoreTri) continue;
+                    const Tri& tr = tris[idx];
+                    if (tr.flags & 4u) continue; // Don't let light fixtures shadow other parts of same fixture
+                    Vec3 h = cross(r.d, tr.e2);
+                    float a = dot(tr.e1, h);
+                    if (std::abs(a) < 1e-7f) continue;
+                    float f = 1.0f / a;
+                    Vec3 s = r.o - tr.v0;
+                    float u = f * dot(s, h);
+                    if (u < 0.0f || u > 1.0f) continue;
+                    Vec3 q = cross(s, tr.e1);
+                    float v = f * dot(r.d, q);
+                    if (v < 0.0f || u + v > 1.0f) continue;
+                    float t = f * dot(tr.e2, q);
+                    if (t > 1e-3f && t < maxT) {
+                        if ((tr.flags & 1u) && tr.transmittance > 0.0f && rng.nextFloat() < tr.transmittance) continue;
+                        return false;
+                    }
+                }
+                if (sp == 0) break;
+                cur = stack[--sp];
+            } else {
+                uint32_t c1 = node.leftFirst;
+                uint32_t c2 = c1 + 1;
+                float d1 = intersectAABB(r, nodes[c1].bmin, nodes[c1].bmax, maxT);
+                float d2 = intersectAABB(r, nodes[c2].bmin, nodes[c2].bmax, maxT);
+                if (d1 > d2) { std::swap(d1, d2); std::swap(c1, c2); }
+                if (d1 >= maxT) {
+                    if (sp == 0) break;
+                    cur = stack[--sp];
+                } else {
+                    cur = c1;
+                    if (d2 < maxT) stack[sp++] = c2;
+                }
+            }
+        }
+        return true;
+    }
+
     Vec3 traceSunTransmittance(const Ray& r, Rng& rng, float maxT = 160.0f) const {
         Vec3 trans(1.0f, 1.0f, 1.0f);
         uint32_t stack[64];
@@ -242,6 +335,7 @@ public:
                 for (uint32_t i = 0; i < node.triCount; i++) {
                     uint32_t idx = triIdx[node.leftFirst + i];
                     const Tri& tr = tris[idx];
+                    if (tr.flags & 4u) continue;
                     Vec3 h = cross(r.d, tr.e2);
                     float a = dot(tr.e1, h);
                     if (std::abs(a) < 1e-7f) continue;
@@ -255,14 +349,12 @@ public:
                     float t = f * dot(tr.e2, q);
                     if (t > 1e-3f && t < maxT) {
                         if (tr.flags & 1u) {
-                            // Stochastic leaf gap vs chlorophyll translucent transmission!
                             if (rng.nextFloat() >= tr.transmittance) {
-                                // Filtered emerald-gold sunlight passing through thin green leaves!
                                 trans = trans * Vec3(0.32f, 0.56f, 0.18f);
                                 if (trans.y < 0.03f) return Vec3(0, 0, 0);
                             }
                         } else {
-                            return Vec3(0, 0, 0); // Solid trunk/rock/terrain blocks sun completely
+                            return Vec3(0, 0, 0);
                         }
                     }
                 }
@@ -303,8 +395,6 @@ private:
     void subdivide(uint32_t nodeIdx) {
         BVHNode& node = nodes[nodeIdx];
         if (node.triCount <= 4) return;
-
-        // Centroid bounds for SAH binning
         AABB cbox;
         for (uint32_t i = 0; i < node.triCount; i++) cbox.grow(centroids[triIdx[node.leftFirst + i]]);
 
@@ -336,7 +426,6 @@ private:
                 leftCount[i] = lsum;
                 lbox.grow(bins[i].box);
                 leftArea[i] = lbox.area();
-
                 rsum += bins[BINS - 1 - i].count;
                 rightCount[BINS - 2 - i] = rsum;
                 rbox.grow(bins[BINS - 1 - i].box);
@@ -381,20 +470,16 @@ private:
     }
 };
 
-// Physical Golden-Hour Sky Dome Radiance (Rayleigh zenith azure + warm Mie golden horizon)
-static Vec3 evalSky(const Vec3& dir, const Vec3& sunDir) {
+static Vec3 evalSky(const Vec3& dir, const SceneEnv& env) {
+    if (env.skyScale <= 0.0001f) return Vec3(0, 0, 0);
     float up = clampf(dir.y, 0.0f, 1.0f);
     float horizon = std::pow(1.0f - up, 3.0f);
-    Vec3 zenith(0.28f, 0.56f, 1.05f);
-    Vec3 horiz(1.55f, 1.04f, 0.56f);
-    Vec3 sky = zenith * (1.0f - horizon) + horiz * horizon;
-    float sunCos = std::max(0.0f, dot(dir, sunDir));
+    Vec3 sky = env.skyZenith * (1.0f - horizon) + env.skyHorizon * horizon;
+    float sunCos = std::max(0.0f, dot(dir, env.sunDir));
     float mie = std::pow(sunCos, 6.0f) * 1.45f + std::pow(sunCos, 38.0f) * 3.0f;
-    sky += Vec3(1.0f, 0.68f, 0.30f) * mie;
-    return sky * 1.25f;
+    sky += env.skyMie * mie;
+    return sky * env.skyScale;
 }
-
-static const Vec3 SUN_RADIANCE(21.0f, 13.8f, 5.9f);
 
 static inline void buildONB(const Vec3& n, Vec3& t, Vec3& b) {
     Vec3 up = std::abs(n.y) < 0.9f ? Vec3(0, 1, 0) : Vec3(1, 0, 0);
@@ -417,38 +502,106 @@ static inline Vec3 sampleUniformSphere(float u1, float u2) {
     return {r * std::cos(phi), z, r * std::sin(phi)};
 }
 
-// Multi-bounce Monte Carlo radiance trace along ray `r` (bounces 1..4)
-static Vec3 traceRadiance(const BVH& bvh, const Ray& startRay, const Vec3& sunDir, Rng& rng, int maxBounces = 4) {
+// Power-weighted Next-Event Estimation (NEE) against all emissive area-light triangles!
+// Returns direct irradiance / PI arriving at (p, n) from emissive triangles.
+static Vec3 sampleEmissiveNEE(const BVH& bvh, const Vec3& p, const Vec3& n, Rng& rng, int numSamples = 2) {
+    if (bvh.lights.empty() || bvh.totalLightPower <= 0.0f) return Vec3(0, 0, 0);
+    Vec3 sum(0, 0, 0);
+
+    for (int s = 0; s < numSamples; s++) {
+        float uPick = (float(s) + rng.nextFloat()) / float(numSamples);
+        auto it = std::lower_bound(bvh.lights.begin(), bvh.lights.end(), uPick,
+                                   [](const EmissiveLight& a, float val) { return a.cdf < val; });
+        if (it == bvh.lights.end()) it = bvh.lights.end() - 1;
+        const EmissiveLight& el = *it;
+        const Tri& lt = bvh.tris[el.triIdx];
+
+        // Uniform point on triangle
+        float r1 = std::sqrt(rng.nextFloat());
+        float r2 = rng.nextFloat();
+        Vec3 lp = lt.v0 + lt.e1 * (1.0f - r1) + lt.e2 * (r1 * r2);
+
+        Vec3 toL = lp - p;
+        float dist2 = dot(toL, toL);
+        if (dist2 < 0.04f) continue;
+        float dist = std::sqrt(dist2);
+        Vec3 dir = toL * (1.0f / dist);
+
+        float cosSurf = dot(n, dir);
+        if (cosSurf <= 0.001f) continue;
+
+        // Treat neon tubes / fixtures as double-sided diffuse emitters for clean architectural bounce
+        float cosLight = std::abs(dot(lt.n, dir));
+        if (cosLight < 0.04f) cosLight = 0.25f;
+
+        if (!bvh.isVisible(Ray(p + n * 0.025f, dir), dist - 0.04f, int(el.triIdx), rng)) continue;
+
+        float lum = lt.albedo.x * 0.299f + lt.albedo.y * 0.587f + lt.albedo.z * 0.114f;
+        float probTri = (std::max(lum, 0.05f) * el.area) / bvh.totalLightPower;
+        float pdfArea = probTri / std::max(el.area, 1e-6f);
+
+        // Soft geometric clamp avoids near-tube fireflies while preserving accurate falloff
+        float geom = (cosSurf * cosLight) / std::max(dist2, 0.35f);
+        Vec3 contrib = lt.albedo * (geom / (pdfArea * PI));
+        contrib.x = std::min(contrib.x, 12.0f);
+        contrib.y = std::min(contrib.y, 12.0f);
+        contrib.z = std::min(contrib.z, 12.0f);
+        sum += contrib;
+    }
+    return sum * (1.0f / float(numSamples));
+}
+
+// Multi-bounce Monte Carlo radiance trace along ray `startRay` (bounces 1..4)
+static Vec3 traceRadiance(const BVH& bvh, const Ray& startRay, const SceneEnv& env, Rng& rng, int maxBounces = 4, bool collectFirstEmissive = true) {
     Vec3 radiance(0, 0, 0);
     Vec3 throughput(1, 1, 1);
     Ray ray = startRay;
+    const bool hasSun = (env.sunColor.x + env.sunColor.y + env.sunColor.z) > 0.001f;
+    const bool hasEmissives = !bvh.lights.empty();
 
     for (int bounce = 0; bounce < maxBounces; bounce++) {
-        Hit hit = bvh.trace(ray, rng, 140.0f);
+        Hit hit = bvh.trace(ray, rng, 150.0f);
         if (hit.triIdx < 0) {
-            radiance += throughput * evalSky(ray.d, sunDir);
+            radiance += throughput * evalSky(ray.d, env);
             break;
         }
 
         const Tri& tr = bvh.tris[hit.triIdx];
+        if (tr.flags & 4u) {
+            if (bounce == 0 && collectFirstEmissive) {
+                radiance += throughput * tr.albedo;
+            }
+            break;
+        }
+
         Vec3 p = ray.o + ray.d * hit.t;
         Vec3 n = dot(tr.n, ray.d) < 0.0f ? tr.n : tr.n * -1.0f;
         bool isFoliage = (tr.flags & 1u) != 0;
 
-        Vec3 jitterSun = normalize(sunDir + Vec3(rng.nextFloat() - 0.5f, rng.nextFloat() - 0.5f, rng.nextFloat() - 0.5f) * 0.025f);
-        float ndl = dot(n, jitterSun);
-        if (ndl > 0.0f) {
-            Vec3 vis = bvh.traceSunTransmittance(Ray(p + n * 0.022f, jitterSun), rng);
-            if (vis.x + vis.y + vis.z > 0.001f) {
-                radiance += throughput * tr.albedo * INV_PI * SUN_RADIANCE * vis * ndl;
+        // 1. Direct Sun NEE
+        if (hasSun) {
+            Vec3 jitterSun = normalize(env.sunDir + Vec3(rng.nextFloat() - 0.5f, rng.nextFloat() - 0.5f, rng.nextFloat() - 0.5f) * 0.025f);
+            float ndl = dot(n, jitterSun);
+            if (ndl > 0.0f) {
+                Vec3 vis = bvh.traceSunTransmittance(Ray(p + n * 0.022f, jitterSun), rng);
+                if (vis.x + vis.y + vis.z > 0.001f) {
+                    radiance += throughput * tr.albedo * INV_PI * env.sunColor * vis * ndl;
+                }
+            } else if (isFoliage) {
+                float backNdl = -ndl;
+                Vec3 vis = bvh.traceSunTransmittance(Ray(p - n * 0.022f, jitterSun), rng);
+                if (vis.x + vis.y + vis.z > 0.001f) {
+                    Vec3 transCol = tr.albedo * Vec3(1.22f, 1.62f, 0.68f);
+                    radiance += throughput * transCol * INV_PI * env.sunColor * vis * (backNdl * 0.68f);
+                }
             }
-        } else if (isFoliage) {
-            float backNdl = -ndl;
-            Vec3 vis = bvh.traceSunTransmittance(Ray(p - n * 0.022f, jitterSun), rng);
-            if (vis.x + vis.y + vis.z > 0.001f) {
-                Vec3 transCol = tr.albedo * Vec3(1.22f, 1.62f, 0.68f);
-                radiance += throughput * transCol * INV_PI * SUN_RADIANCE * vis * (backNdl * 0.68f);
-            }
+        }
+
+        // 2. Direct Emissive Area-Light NEE (neon tubes, backlit bar, mall signs, London embers!)
+        if (hasEmissives) {
+            int neeSamples = (bounce == 0) ? 2 : 1;
+            Vec3 eIrr = sampleEmissiveNEE(bvh, p, n, rng, neeSamples);
+            radiance += throughput * tr.albedo * eIrr;
         }
 
         if (bounce == maxBounces - 1) break;
@@ -462,11 +615,11 @@ static Vec3 traceRadiance(const BVH& bvh, const Ray& startRay, const Vec3& sunDi
         } else {
             nextDir = sampleCosineHemisphere(n, rng.nextFloat(), rng.nextFloat());
             nextOrigin = p + n * 0.022f;
-            throughput = throughput * (tr.albedo * 1.32f);
+            throughput = throughput * (tr.albedo * 1.26f);
         }
 
         if (bounce >= 1) {
-            float pSurvive = clampf(std::max({throughput.x, throughput.y, throughput.z}), 0.14f, 0.94f);
+            float pSurvive = clampf(std::max({throughput.x, throughput.y, throughput.z}), 0.16f, 0.94f);
             if (rng.nextFloat() > pSurvive) break;
             throughput = throughput * (1.0f / pSurvive);
         }
@@ -474,9 +627,9 @@ static Vec3 traceRadiance(const BVH& bvh, const Ray& startRay, const Vec3& sunDi
         ray = Ray(nextOrigin, nextDir);
     }
 
-    radiance.x = std::min(radiance.x, 16.0f);
-    radiance.y = std::min(radiance.y, 16.0f);
-    radiance.z = std::min(radiance.z, 16.0f);
+    radiance.x = clampf(radiance.x, 0.0f, 16.0f);
+    radiance.y = clampf(radiance.y, 0.0f, 16.0f);
+    radiance.z = clampf(radiance.z, 0.0f, 16.0f);
     return radiance;
 }
 
@@ -499,24 +652,53 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    uint32_t magic = 0, numTris = 0, lmRes = 0, reserved[4];
-    float worldSize = 96.0f, waterY = -0.35f;
-    Vec3 sunDir;
+    uint32_t magic = 0, numTris = 0, lmRes = 0;
+    SceneEnv env;
     in.read(reinterpret_cast<char*>(&magic), 4);
-    in.read(reinterpret_cast<char*>(&numTris), 4);
-    in.read(reinterpret_cast<char*>(&worldSize), 4);
-    in.read(reinterpret_cast<char*>(&sunDir.x), 4);
-    in.read(reinterpret_cast<char*>(&sunDir.y), 4);
-    in.read(reinterpret_cast<char*>(&sunDir.z), 4);
-    in.read(reinterpret_cast<char*>(&waterY), 4);
-    in.read(reinterpret_cast<char*>(&lmRes), 4);
-    in.read(reinterpret_cast<char*>(reserved), 16);
 
-    if (magic != 0x53594C56u) {
-        std::cerr << "Invalid scene.bin magic\n";
+    if (magic == 0x53594C56u) {
+        // Legacy 'SYLV' 48-byte header
+        uint32_t reserved[4];
+        in.read(reinterpret_cast<char*>(&numTris), 4);
+        in.read(reinterpret_cast<char*>(&env.worldSize), 4);
+        in.read(reinterpret_cast<char*>(&env.sunDir.x), 4);
+        in.read(reinterpret_cast<char*>(&env.sunDir.y), 4);
+        in.read(reinterpret_cast<char*>(&env.sunDir.z), 4);
+        in.read(reinterpret_cast<char*>(&env.waterY), 4);
+        in.read(reinterpret_cast<char*>(&lmRes), 4);
+        in.read(reinterpret_cast<char*>(reserved), 16);
+    } else if (magic == 0x53594C32u) {
+        // V2 'SYL2' 160-byte header
+        uint32_t px, py, pz, sppF, sppP;
+        in.read(reinterpret_cast<char*>(&numTris), 4);
+        in.read(reinterpret_cast<char*>(&lmRes), 4);
+        in.read(reinterpret_cast<char*>(&px), 4);
+        in.read(reinterpret_cast<char*>(&py), 4);
+        in.read(reinterpret_cast<char*>(&pz), 4);
+        env.probeX = int(px); env.probeY = int(py); env.probeZ = int(pz);
+        in.read(reinterpret_cast<char*>(&env.worldSize), 4);
+        in.read(reinterpret_cast<char*>(&env.waterY), 4);
+        in.read(reinterpret_cast<char*>(&env.sunDir), 12);
+        in.read(reinterpret_cast<char*>(&env.sunColor), 12);
+        in.read(reinterpret_cast<char*>(&env.skyZenith), 12);
+        in.read(reinterpret_cast<char*>(&env.skyHorizon), 12);
+        in.read(reinterpret_cast<char*>(&env.skyMie), 12);
+        in.read(reinterpret_cast<char*>(&env.skyScale), 4);
+        in.read(reinterpret_cast<char*>(&env.probeMin), 12);
+        in.read(reinterpret_cast<char*>(&env.probeMax), 12);
+        in.read(reinterpret_cast<char*>(&env.previewCam), 12);
+        in.read(reinterpret_cast<char*>(&env.previewLook), 12);
+        in.read(reinterpret_cast<char*>(&env.floorClearance), 4);
+        in.read(reinterpret_cast<char*>(&sppF), 4);
+        in.read(reinterpret_cast<char*>(&sppP), 4);
+        in.read(reinterpret_cast<char*>(&env.envFlags), 4);
+        env.sppFloor = int(sppF);
+        env.sppProbe = int(sppP);
+    } else {
+        std::cerr << "Invalid scene.bin magic: " << std::hex << magic << "\n";
         return 1;
     }
-    sunDir = normalize(sunDir);
+    env.sunDir = normalize(env.sunDir);
 
     std::vector<RawTri> rawTris(numTris);
     in.read(reinterpret_cast<char*>(rawTris.data()), std::streamsize(numTris) * sizeof(RawTri));
@@ -535,7 +717,10 @@ int main(int argc, char** argv) {
         Vec3 v2 = {rt.v2[0], rt.v2[1], rt.v2[2]};
         tr.e1 = v1 - tr.v0;
         tr.e2 = v2 - tr.v0;
-        tr.n = normalize(cross(tr.e1, tr.e2));
+        Vec3 cr = cross(tr.e1, tr.e2);
+        float crLen = length(cr);
+        tr.area = 0.5f * crLen;
+        tr.n = crLen > 1e-8f ? cr * (1.0f / crLen) : Vec3(0, 1, 0);
         tr.albedo = {rt.albedo[0], rt.albedo[1], rt.albedo[2]};
         tr.transmittance = rt.transmittance;
         tr.flags = rt.flags;
@@ -545,17 +730,19 @@ int main(int argc, char** argv) {
     BVH bvh;
     bvh.build(std::move(tris));
     auto tBVH = std::chrono::steady_clock::now();
-    std::cout << "[C++ GI Baker] Built SAH-BVH (" << bvh.tris.size() << " tris, " << bvh.nodes.size()
-              << " nodes) in " << std::chrono::duration<double>(tBVH - tStart).count() << "s\n";
+    std::cout << "[C++ GI Baker] Built SAH-BVH (" << bvh.tris.size() << " tris, " << bvh.lights.size()
+              << " emissive tris, " << bvh.nodes.size() << " nodes) in "
+              << std::chrono::duration<double>(tBVH - tStart).count() << "s\n";
 
     unsigned numThreads = std::max(1u, std::thread::hardware_concurrency());
-    std::cout << "[C++ GI Baker] Using " << numThreads << " threads\n";
+    const bool hasSun = (env.sunColor.x + env.sunColor.y + env.sunColor.z) > 0.001f;
+    const bool hasEmissives = !bvh.lights.empty();
 
     // =========================================================================
-    // PASS 1: 512x512 Terrain Multi-Bounce HDR Indirect Lightmap + Bent Normals
+    // PASS 1: Floor / Ground Multi-Bounce HDR Lightmap + Bent Normals
     // =========================================================================
     const int W = int(lmRes), H = int(lmRes);
-    const int TERRAIN_SPP = 40;
+    const int FLOOR_SPP = env.sppFloor;
     std::vector<Vec3> irrRaw(W * H);
     std::vector<float> skyVisRaw(W * H);
     std::vector<Vec3> bentDirRaw(W * H);
@@ -572,59 +759,64 @@ int main(int argc, char** argv) {
                     const TerrainSample& s = lmGrid[idx];
                     Vec3 pos(s.px, s.py, s.pz);
                     Vec3 norm = normalize(Vec3(s.nx, s.ny, s.nz));
-                    // 14cm normal clearance eliminates self-intersection against 144x144 terrain triangles!
-                    Vec3 orig = pos + norm * 0.14f;
+                    Vec3 orig = pos + norm * env.floorClearance;
                     Rng rng(uint64_t(idx) * 1973ULL + 9277ULL);
 
                     Vec3 irrSum(0, 0, 0);
                     Vec3 bentSum(0, 0, 0);
                     float skyHits = 0.0f;
 
-                    for (int k = 0; k < TERRAIN_SPP; k++) {
-                        // Stratified cosine-weighted hemisphere sampling (4x10 strata)
-                        int sx = k % 8, sy = k / 8;
-                        float u1 = (sx + rng.nextFloat()) / 8.0f;
-                        float u2 = (sy + rng.nextFloat()) / 5.0f;
+                    // Explicit direct emissive NEE onto the floor for razor-sharp neon/ember pools!
+                    if (hasEmissives) {
+                        Vec3 directE = sampleEmissiveNEE(bvh, orig, norm, rng, 6);
+                        irrSum += directE * float(FLOOR_SPP);
+                    }
+
+                    int sxCount = 8;
+                    int syCount = std::max(1, FLOOR_SPP / sxCount);
+                    for (int k = 0; k < FLOOR_SPP; k++) {
+                        int sx = k % sxCount, sy = (k / sxCount) % syCount;
+                        float u1 = (sx + rng.nextFloat()) / float(sxCount);
+                        float u2 = (sy + rng.nextFloat()) / float(syCount);
                         Vec3 dir = sampleCosineHemisphere(norm, u1, u2);
-                        // Check direct sky vs multi-bounce indirect
-                        Hit h0 = bvh.trace(Ray(orig, dir), rng, 140.0f);
+                        Hit h0 = bvh.trace(Ray(orig, dir), rng, 150.0f);
                         Vec3 L;
                         if (h0.triIdx < 0) {
-                            L = evalSky(dir, sunDir);
+                            L = evalSky(dir, env);
                             skyHits += 1.0f;
                             bentSum += dir * (0.35f + 0.65f * (L.x + L.y + L.z));
                         } else {
-                            // Full multi-bounce indirect trace!
-                            L = traceRadiance(bvh, Ray(orig, dir), sunDir, rng, 4);
+                            // Avoid double-counting direct emissive hits since NEE handled direct emissive above!
+                            L = traceRadiance(bvh, Ray(orig, dir), env, rng, 4, !hasEmissives);
                             float lum = L.x * 0.299f + L.y * 0.587f + L.z * 0.114f;
                             bentSum += dir * (0.15f + lum * 1.4f);
                         }
-                        // Cosine-weighted PDF = cos(theta)/PI -> irradiance/PI = average(L)
                         irrSum += L;
                     }
 
-                    // Soft baked sun transmittance hint (8 jittered shadow rays for distant/blended dapple)
                     float sunVis = 0.0f;
-                    for (int k = 0; k < 8; k++) {
-                        Vec3 jd = normalize(sunDir + Vec3(rng.nextFloat() - 0.5f, rng.nextFloat() - 0.5f, rng.nextFloat() - 0.5f) * 0.045f);
-                        Vec3 vt = bvh.traceSunTransmittance(Ray(orig, jd), rng);
-                        sunVis += (vt.x * 0.3f + vt.y * 0.55f + vt.z * 0.15f);
+                    if (hasSun) {
+                        for (int k = 0; k < 8; k++) {
+                            Vec3 jd = normalize(env.sunDir + Vec3(rng.nextFloat() - 0.5f, rng.nextFloat() - 0.5f, rng.nextFloat() - 0.5f) * 0.045f);
+                            Vec3 vt = bvh.traceSunTransmittance(Ray(orig, jd), rng);
+                            sunVis += (vt.x * 0.3f + vt.y * 0.55f + vt.z * 0.15f);
+                        }
+                        sunVis /= 8.0f;
                     }
 
-                    irrRaw[idx] = irrSum * (1.0f / float(TERRAIN_SPP));
-                    skyVisRaw[idx] = skyHits / float(TERRAIN_SPP);
+                    irrRaw[idx] = irrSum * (1.0f / float(FLOOR_SPP));
+                    skyVisRaw[idx] = skyHits / float(FLOOR_SPP);
                     bentDirRaw[idx] = length(bentSum) > 1e-5f ? normalize(bentSum) : norm;
-                    sunHintRaw[idx] = sunVis / 8.0f;
+                    sunHintRaw[idx] = sunVis;
                 }
             }
         };
-
         std::vector<std::thread> pool;
         for (unsigned t = 0; t < numThreads; t++) pool.emplace_back(worker);
         for (auto& th : pool) th.join();
     }
 
-    // 2-pass edge-preserving bilateral spatial denoiser on terrain HDR lightmap (rock-solid clean!)
+    // 2-pass edge-preserving bilateral spatial denoiser
     std::vector<Vec3> irrDenoised = irrRaw;
     std::vector<float> skyDenoised = skyVisRaw;
     std::vector<Vec3> bentDenoised = bentDirRaw;
@@ -652,7 +844,7 @@ int main(int argc, char** argv) {
                         float dh = std::abs(sn.py - sc.py);
                         float dn = std::max(0.0f, dot(nc, Vec3(sn.nx, sn.ny, sn.nz)));
                         float w = std::exp(-(dx * dx + dy * dy) / (2.0f * rad * rad + 0.5f)) *
-                                  std::exp(-dh * 2.2f) * std::pow(dn, 4.0f);
+                                  std::exp(-dh * 2.5f) * std::pow(dn, 4.0f);
                         sumI += srcI[ni] * w;
                         sumS += srcS[ni] * w;
                         sumB += srcB[ni] * w;
@@ -670,7 +862,6 @@ int main(int argc, char** argv) {
         bentDenoised = std::move(dstB);
     }
 
-    // Write media/baked/terrain_gi.bin
     {
         std::ofstream out(outDir + "/terrain_gi.bin", std::ios::binary);
         uint32_t hdr[4] = {0x31494754u /*TGI1*/, uint32_t(W), uint32_t(H), 1u};
@@ -678,11 +869,13 @@ int main(int argc, char** argv) {
 
         std::vector<uint16_t> halfBuf(W * H * 4);
         std::vector<uint8_t> bentBuf(W * H * 4);
+        double avgLum = 0.0;
         for (int i = 0; i < W * H; i++) {
             halfBuf[i * 4 + 0] = floatToHalf(irrDenoised[i].x);
             halfBuf[i * 4 + 1] = floatToHalf(irrDenoised[i].y);
             halfBuf[i * 4 + 2] = floatToHalf(irrDenoised[i].z);
             halfBuf[i * 4 + 3] = floatToHalf(skyDenoised[i]);
+            avgLum += (irrDenoised[i].x + irrDenoised[i].y + irrDenoised[i].z) / 3.0;
 
             const Vec3& b = bentDenoised[i];
             bentBuf[i * 4 + 0] = uint8_t(clampf((b.x * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
@@ -692,28 +885,28 @@ int main(int argc, char** argv) {
         }
         out.write(reinterpret_cast<char*>(halfBuf.data()), std::streamsize(halfBuf.size()) * 2);
         out.write(reinterpret_cast<char*>(bentBuf.data()), std::streamsize(bentBuf.size()));
+        std::cout << "[C++ GI Baker] Floor avg irradiance = " << (avgLum / (W * H)) << "\n";
     }
 
     auto tPass1 = std::chrono::steady_clock::now();
-    std::cout << "[C++ GI Baker] Baked " << W << "x" << H << " terrain HDR lightmap + bent normals in "
+    std::cout << "[C++ GI Baker] Baked " << W << "x" << H << " floor HDR lightmap in "
               << std::chrono::duration<double>(tPass1 - tBVH).count() << "s\n";
 
     // =========================================================================
-    // PASS 2: 36x14x36 3D L1 Spherical Harmonics Multi-Bounce GI Probe Volume
+    // PASS 2: 3D L1 Spherical Harmonics Multi-Bounce GI Probe Volume
     // =========================================================================
-    const int PX = 36, PY = 14, PZ = 36;
-    const Vec3 pMin(-41.0f, -1.2f, -41.0f);
-    const Vec3 pMax(41.0f, 22.8f, 41.0f);
-    const int PROBE_SPP = 80;
+    const int PX = env.probeX, PY = env.probeY, PZ = env.probeZ;
+    const Vec3 pMin = env.probeMin;
+    const Vec3 pMax = env.probeMax;
+    const int PROBE_SPP = env.sppProbe;
+    const bool indoorMode = (env.envFlags & 1u) != 0;
 
-    struct SHProbe {
-        Vec3 c0, cx, cy, cz; // Pre-convolved L0 + L1 irradiance SH (evaluate: c0 + cx*nx + cy*ny + cz*nz)
-    };
+    struct SHProbe { Vec3 c0, cx, cy, cz; };
     std::vector<SHProbe> probes(PX * PY * PZ);
 
     auto lookupGroundY = [&](float wx, float wz) {
-        int ix = std::clamp(int(((wx / worldSize) + 0.5f) * W), 0, W - 1);
-        int iz = std::clamp(int(((wz / worldSize) + 0.5f) * H), 0, H - 1);
+        int ix = std::clamp(int(((wx / env.worldSize) + 0.5f) * W), 0, W - 1);
+        int iz = std::clamp(int(((wz / env.worldSize) + 0.5f) * H), 0, H - 1);
         return lmGrid[iz * W + ix].py;
     };
 
@@ -730,24 +923,23 @@ int main(int argc, char** argv) {
                         float wx = pMin.x + (pMax.x - pMin.x) * (float(ix) / float(PX - 1));
                         int pIdx = (iz * PY + iy) * PX + ix;
 
-                        // Keep probes strictly above terrain surface so floor/rocks never sample dark subterranean void!
-                        float gY = lookupGroundY(wx, wz);
-                        float wy = std::max(wy0, gY + 0.42f);
+                        float wy = wy0;
+                        if (!indoorMode) {
+                            float gY = lookupGroundY(wx, wz);
+                            wy = std::max(wy0, gY + 0.42f);
+                        }
                         Vec3 pos(wx, wy, wz);
 
                         Rng rng(uint64_t(pIdx) * 7919ULL + 104729ULL);
                         Vec3 c0(0, 0, 0), cx(0, 0, 0), cy(0, 0, 0), cz(0, 0, 0);
 
                         for (int k = 0; k < PROBE_SPP; k++) {
-                            // Stratified spherical Fibonacci-like jitter
                             float u1 = (float(k) + rng.nextFloat()) / float(PROBE_SPP);
                             float u2 = std::fmod(float(k) * 0.61803398875f + rng.nextFloat() * 0.08f, 1.0f);
                             Vec3 dir = sampleUniformSphere(u1, u2);
-                            Vec3 L = traceRadiance(bvh, Ray(pos, dir), sunDir, rng, 4);
+                            // Collect direct emissive hits for probes so SH directionality points straight at neon tubes & embers!
+                            Vec3 L = traceRadiance(bvh, Ray(pos, dir), env, rng, 4, true);
 
-                            // Pre-convolved Lambertian irradiance / PI projection:
-                            // E(n)/PI = integral(L(w) * max(0, n.w) dw) / PI
-                            // L0 weight = 1/4PI * 4PI = 1.0, L1 weight = (2/3) * 3 = 2.0 (with 0.80 Hanning window -> 1.60)
                             c0 += L;
                             cx += L * dir.x;
                             cy += L * dir.y;
@@ -763,13 +955,14 @@ int main(int argc, char** argv) {
                 }
             }
         };
-
         std::vector<std::thread> pool;
         for (unsigned t = 0; t < numThreads; t++) pool.emplace_back(worker);
         for (auto& th : pool) th.join();
     }
 
-    // Light 3D spatial smoothing on probes (0.65 center + 0.35 6-neighbors) for artifact-free interpolation
+    // Light 3D spatial smoothing (slightly lighter in indoor scenes so neon walls stay punchy!)
+    float selfW = indoorMode ? 0.72f : 0.64f;
+    float nbrW = (1.0f - selfW) / 6.0f;
     std::vector<SHProbe> smoothProbes = probes;
     for (int iz = 0; iz < PZ; iz++) {
         for (int iy = 0; iy < PY; iy++) {
@@ -778,28 +971,19 @@ int main(int argc, char** argv) {
                     return probes[(std::clamp(z, 0, PZ - 1) * PY + std::clamp(y, 0, PY - 1)) * PX + std::clamp(x, 0, PX - 1)];
                 };
                 const SHProbe& p = at(ix, iy, iz);
-                Vec3 n0 = at(ix - 1, iy, iz).c0 + at(ix + 1, iy, iz).c0 +
-                          at(ix, iy - 1, iz).c0 + at(ix, iy + 1, iz).c0 +
-                          at(ix, iy, iz - 1).c0 + at(ix, iy, iz + 1).c0;
-                Vec3 nx = at(ix - 1, iy, iz).cx + at(ix + 1, iy, iz).cx +
-                          at(ix, iy - 1, iz).cx + at(ix, iy + 1, iz).cx +
-                          at(ix, iy, iz - 1).cx + at(ix, iy, iz + 1).cx;
-                Vec3 ny = at(ix - 1, iy, iz).cy + at(ix + 1, iy, iz).cy +
-                          at(ix, iy - 1, iz).cy + at(ix, iy + 1, iz).cy +
-                          at(ix, iy, iz - 1).cy + at(ix, iy, iz + 1).cy;
-                Vec3 nz = at(ix - 1, iy, iz).cz + at(ix + 1, iy, iz).cz +
-                          at(ix, iy - 1, iz).cz + at(ix, iy + 1, iz).cz +
-                          at(ix, iy, iz - 1).cz + at(ix, iy, iz + 1).cz;
+                Vec3 n0 = at(ix - 1, iy, iz).c0 + at(ix + 1, iy, iz).c0 + at(ix, iy - 1, iz).c0 + at(ix, iy + 1, iz).c0 + at(ix, iy, iz - 1).c0 + at(ix, iy, iz + 1).c0;
+                Vec3 nx = at(ix - 1, iy, iz).cx + at(ix + 1, iy, iz).cx + at(ix, iy - 1, iz).cx + at(ix, iy + 1, iz).cx + at(ix, iy, iz - 1).cx + at(ix, iy, iz + 1).cx;
+                Vec3 ny = at(ix - 1, iy, iz).cy + at(ix + 1, iy, iz).cy + at(ix, iy - 1, iz).cy + at(ix, iy + 1, iz).cy + at(ix, iy, iz - 1).cy + at(ix, iy, iz + 1).cy;
+                Vec3 nz = at(ix - 1, iy, iz).cz + at(ix + 1, iy, iz).cz + at(ix, iy - 1, iz).cz + at(ix, iy + 1, iz).cz + at(ix, iy, iz - 1).cz + at(ix, iy, iz + 1).cz;
                 int idx = (iz * PY + iy) * PX + ix;
-                smoothProbes[idx].c0 = p.c0 * 0.64f + n0 * (0.36f / 6.0f);
-                smoothProbes[idx].cx = p.cx * 0.64f + nx * (0.36f / 6.0f);
-                smoothProbes[idx].cy = p.cy * 0.64f + ny * (0.36f / 6.0f);
-                smoothProbes[idx].cz = p.cz * 0.64f + nz * (0.36f / 6.0f);
+                smoothProbes[idx].c0 = p.c0 * selfW + n0 * nbrW;
+                smoothProbes[idx].cx = p.cx * selfW + nx * nbrW;
+                smoothProbes[idx].cy = p.cy * selfW + ny * nbrW;
+                smoothProbes[idx].cz = p.cz * selfW + nz * nbrW;
             }
         }
     }
 
-    // Write media/baked/probes_sh.bin
     {
         std::ofstream out(outDir + "/probes_sh.bin", std::ios::binary);
         uint32_t hdr[4] = {0x31504853u /*SHP1*/, uint32_t(PX), uint32_t(PY), uint32_t(PZ)};
@@ -807,15 +991,11 @@ int main(int argc, char** argv) {
         out.write(reinterpret_cast<char*>(hdr), 16);
         out.write(reinterpret_cast<char*>(bounds), 24);
 
-        // Store 4 separate RGBA16F 3D texture blocks so WebGL2 can upload directly to 4 sampler3Ds!
-        // Block 0: (c0.r, c0.g, c0.b, 1.0)
-        // Block 1: (cx.r, cx.g, cx.b, 0.0)
-        // Block 2: (cy.r, cy.g, cy.b, 0.0)
-        // Block 3: (cz.r, cz.g, cz.b, 0.0)
-        // Even leaner: store 12 float16s per probe [c0.rgb, cx.rgb, cy.rgb, cz.rgb] and unpack in JS in 1ms!
         std::vector<uint16_t> buf(smoothProbes.size() * 12);
+        double avgC0 = 0.0;
         for (size_t i = 0; i < smoothProbes.size(); i++) {
             const SHProbe& sp = smoothProbes[i];
+            avgC0 += (sp.c0.x + sp.c0.y + sp.c0.z) / 3.0;
             buf[i * 12 + 0] = floatToHalf(sp.c0.x);
             buf[i * 12 + 1] = floatToHalf(sp.c0.y);
             buf[i * 12 + 2] = floatToHalf(sp.c0.z);
@@ -830,6 +1010,7 @@ int main(int argc, char** argv) {
             buf[i * 12 + 11] = floatToHalf(sp.cz.z);
         }
         out.write(reinterpret_cast<char*>(buf.data()), std::streamsize(buf.size()) * 2);
+        std::cout << "[C++ GI Baker] Probes avg c0 = " << (avgC0 / smoothProbes.size()) << "\n";
     }
 
     auto tPass2 = std::chrono::steady_clock::now();
@@ -837,16 +1018,16 @@ int main(int argc, char** argv) {
               << ") 3D L1 SH probes in " << std::chrono::duration<double>(tPass2 - tPass1).count() << "s\n";
 
     // =========================================================================
-    // PASS 3: Quick Path-Traced Verification Render from Cathedral Grove
+    // PASS 3: Quick Path-Traced Reference Render (baker/preview_<name>.ppm)
     // =========================================================================
     {
         const int RW = 480, RH = 270, SPP = 16;
-        Vec3 camPos(5.4f, lookupGroundY(5.4f, 15.6f) + 1.65f, 15.6f);
-        Vec3 lookAt(-2.5f, 1.4f, 1.5f);
+        Vec3 camPos = env.previewCam;
+        Vec3 lookAt = env.previewLook;
         Vec3 fwd = normalize(lookAt - camPos);
         Vec3 right = normalize(cross(fwd, Vec3(0, 1, 0)));
         Vec3 up = cross(right, fwd);
-        float fovScale = std::tan(58.0f * 0.5f * PI / 180.0f);
+        float fovScale = std::tan(60.0f * 0.5f * PI / 180.0f);
         float aspect = float(RW) / float(RH);
 
         std::vector<uint8_t> img(RW * RH * 3);
@@ -862,10 +1043,9 @@ int main(int argc, char** argv) {
                         float u = ((x + rng.nextFloat()) / RW * 2.0f - 1.0f) * aspect * fovScale;
                         float v = (1.0f - (y + rng.nextFloat()) / RH * 2.0f) * fovScale;
                         Vec3 dir = normalize(fwd + right * u + up * v);
-                        col += traceRadiance(bvh, Ray(camPos, dir), sunDir, rng, 4);
+                        col += traceRadiance(bvh, Ray(camPos, dir), env, rng, 4, true);
                     }
                     col = col * (1.25f / float(SPP));
-                    // ACES filmic preview tonemap
                     auto aces = [](float x) {
                         return clampf((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.0f, 1.0f);
                     };

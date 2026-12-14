@@ -405,7 +405,14 @@ export async function createForestScene(renderer, bakedGI, onProgress = () => {}
       side: THREE.BackSide,
       depthWrite: false,
       depthTest: true,
-      uniforms: { uSunDir: shared.uSunDir },
+      uniforms: {
+        uSunDir: shared.uSunDir,
+        uSkyZenith: { value: new THREE.Vector3(0.20, 0.44, 0.90) },
+        uSkyHorizon: { value: new THREE.Vector3(1.42, 0.88, 0.46) },
+        uSkyMie: { value: new THREE.Vector3(1.0, 0.66, 0.28) },
+        uSunDiscColor: { value: new THREE.Vector3(20.0, 13.0, 5.8) },
+        uSkyScale: { value: 0.95 },
+      },
       vertexShader: SKY_VERT,
       fragmentShader: SKY_FRAG,
     })
@@ -848,15 +855,46 @@ export async function createForestScene(renderer, bakedGI, onProgress = () => {}
     birdInst.instanceMatrix.needsUpdate = true;
   }
 
+  function dispose() {
+    const mats = new Set();
+    const geos = new Set();
+    scene.traverse((obj) => {
+      if (obj.geometry) geos.add(obj.geometry);
+      if (obj.material) mats.add(obj.material);
+    });
+    for (const item of shadowCasters) {
+      if (item.depthMat) mats.add(item.depthMat);
+    }
+    for (const g of geos) g.dispose();
+    for (const m of mats) m.dispose();
+    for (const t of Object.values(tex)) t?.dispose();
+    dummyTex.dispose();
+    bakedGI.dispose?.();
+  }
+
   return {
+    id: 'sylva',
     scene,
     layout,
     shared,
     dummyTex,
     shadowCasters,
     waterMesh,
+    waterY: WATER_Y,
     cascadeMesh,
     pollenPts,
+    skyConfig: {
+      sunDir: SUN_DIR,
+      sunColor: [14.5, 9.0, 3.6],
+      shadowExtent: 26.0,
+      shadowFocusDist: 11.0,
+      volumetricColor: [1.12, 0.78, 0.36],
+      volumetricIntensity: 0.48,
+      exposureBase: 0.96,
+      useCanopyAdaptation: true,
+    },
     updateFauna,
+    update: updateFauna,
+    dispose,
   };
 }
