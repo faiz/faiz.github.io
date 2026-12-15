@@ -1,9 +1,9 @@
 // Unified WebGL2 Architectural Scene Builder for Meridian Galleria (Mall), Club Velour, and London 1940:
-// - Loads per-world WebP PBR textures (albedo, normal, ORM, alpha cards) lazily on demand
+// - Lazily loads per-world PBR textures, alpha cards, graffiti/signage decals, backlit onyx & skyline
+// - Binds per-surface 640x640 C++ UV2 HDR lightmaps + ray-traced local crevice AO (aLmUv)
 // - Strictly <= 10 fragment samplers per shader (100% iOS Safari / mobile WebGL2 compliant!)
-// - Real-time planar reflections (Mall rainwater fountain, Club black marble mirror, London puddles)
-// - Dynamic atmosphere particles (dust motes, club mirror-ball sparkles, London dawn ash)
-// - Clean full GPU resource disposal on world switch!
+// - Real-time planar reflections (organic ragged rainwater puddles & obsidian Nero Marquina mirror)
+// - Dynamic atmosphere particles (dust motes, club bokeh, London ash) + full GPU disposal on switch!
 
 import * as THREE from 'three';
 import { buildMallWorldData } from '../worlds/mallLayout.js';
@@ -12,6 +12,7 @@ import { buildLondonWorldData } from '../worlds/londonLayout.js';
 import { ARCH_VERT, ARCH_FRAG } from '../shaders/archShader.js';
 import { REFLECT_VERT, REFLECT_FRAG } from '../shaders/reflectSurfaceShader.js';
 import { FOLIAGE_VERT, FOLIAGE_FRAG, FOLIAGE_DEPTH_VERT, FOLIAGE_DEPTH_FRAG } from '../shaders/foliageShader.js';
+import { DECAL_VERT, DECAL_FRAG, EMISSIVE_TEX_FRAG, SKYLINE_FRAG } from '../shaders/decalShader.js';
 import { SKY_VERT, SKY_FRAG } from '../shaders/postShaders.js';
 
 const SOLID_DEPTH_VERT = /* glsl */ `
@@ -33,6 +34,13 @@ function arraysToGeo(arr) {
   geo.setAttribute('normal', new THREE.BufferAttribute(arr.normals, 3));
   geo.setAttribute('uv', new THREE.BufferAttribute(arr.uvs, 2));
   if (arr.colors) geo.setAttribute('color', new THREE.BufferAttribute(arr.colors, 3));
+  if (arr.lmUvs) {
+    geo.setAttribute('aLmUv', new THREE.BufferAttribute(arr.lmUvs, 2));
+  } else {
+    const fallback = new Float32Array((arr.positions.length / 3) * 2);
+    fallback.fill(-1.0);
+    geo.setAttribute('aLmUv', new THREE.BufferAttribute(fallback, 2));
+  }
   geo.setIndex(new THREE.BufferAttribute(arr.indices, 1));
   geo.computeBoundingSphere();
   return geo;
@@ -54,25 +62,24 @@ function makeDummyTex() {
   return tex;
 }
 
-// Floating world-specific atmospheric particles (Mall sunlit dust, Club neon bokeh, London dawn ash!)
 function buildWorldParticles(worldId, shared) {
   const isClub = worldId === 'club';
   const isLondon = worldId === 'london';
-  const count = isClub ? 420 : 620;
+  const count = isClub ? 380 : 680;
   const pos = new Float32Array(count * 3);
   const seed = new Float32Array(count * 3);
 
-  const rx = isClub ? 15.5 : isLondon ? 11.0 : 17.0;
-  const rz = isClub ? 16.5 : isLondon ? 22.0 : 24.0;
-  const maxY = isClub ? 4.8 : isLondon ? 11.0 : 10.5;
+  const rx = isClub ? 15.5 : isLondon ? 11.5 : 16.5;
+  const rz = isClub ? 16.5 : isLondon ? 22.0 : 23.0;
+  const maxY = isClub ? 4.8 : isLondon ? 10.5 : 10.2;
 
   for (let i = 0; i < count; i++) {
     pos[i * 3] = (Math.random() * 2 - 1) * rx;
-    pos[i * 3 + 1] = 0.35 + Math.random() * maxY;
+    pos[i * 3 + 1] = 0.30 + Math.random() * maxY;
     pos[i * 3 + 2] = (Math.random() * 2 - 1) * rz;
     seed[i * 3] = Math.random() * 6.283;
     seed[i * 3 + 1] = 0.5 + Math.random() * 1.4;
-    seed[i * 3 + 2] = 0.6 + Math.random() * 1.1;
+    seed[i * 3 + 2] = 0.55 + Math.random() * 1.1;
   }
 
   const geo = new THREE.BufferGeometry();
@@ -80,10 +87,10 @@ function buildWorldParticles(worldId, shared) {
   geo.setAttribute('aSeed', new THREE.BufferAttribute(seed, 3));
 
   const pColor = isClub
-    ? new THREE.Vector3(1.4, 0.52, 0.95)
+    ? new THREE.Vector3(1.4, 0.55, 0.92)
     : isLondon
-      ? new THREE.Vector3(0.95, 0.64, 0.44)
-      : new THREE.Vector3(1.15, 0.96, 0.70);
+      ? new THREE.Vector3(1.05, 0.62, 0.36)
+      : new THREE.Vector3(1.25, 0.95, 0.60);
 
   const mat = new THREE.ShaderMaterial({
     glslVersion: THREE.GLSL3,
@@ -93,7 +100,7 @@ function buildWorldParticles(worldId, shared) {
     uniforms: {
       uTime: shared.uTime,
       uPartColor: { value: pColor },
-      uDriftUp: { value: isLondon ? 0.35 : 0.08 },
+      uDriftUp: { value: isLondon ? 0.38 : 0.06 },
     },
     vertexShader: /* glsl */ `
       in vec3 aSeed;
@@ -103,15 +110,15 @@ function buildWorldParticles(worldId, shared) {
       out float vTint;
       void main() {
         vec3 p = position;
-        p.x += sin(uTime * 0.26 * aSeed.y + aSeed.x) * 0.65;
-        p.y += mod(uTime * uDriftUp * aSeed.y + aSeed.x, 4.0) * 0.25 + cos(uTime * 0.21 * aSeed.y + aSeed.x) * 0.35;
-        p.z += cos(uTime * 0.24 * aSeed.y - aSeed.x) * 0.65;
+        p.x += sin(uTime * 0.24 * aSeed.y + aSeed.x) * 0.65;
+        p.y += mod(uTime * uDriftUp * aSeed.y + aSeed.x, 4.0) * 0.24 + cos(uTime * 0.20 * aSeed.y + aSeed.x) * 0.32;
+        p.z += cos(uTime * 0.22 * aSeed.y - aSeed.x) * 0.65;
         vec4 mv = viewMatrix * vec4(p, 1.0);
         float dist = max(-mv.z, 0.5);
-        vAlpha = smoothstep(28.0, 4.5, dist) * smoothstep(0.6, 2.0, dist) * (0.45 + 0.55 * sin(uTime * 1.3 + aSeed.x * 3.0));
+        vAlpha = smoothstep(26.0, 4.0, dist) * smoothstep(0.6, 2.0, dist) * (0.45 + 0.55 * sin(uTime * 1.3 + aSeed.x * 3.0));
         vAlpha = max(vAlpha, 0.0);
         vTint = fract(aSeed.x * 1.73);
-        gl_PointSize = clamp((19.0 * aSeed.z) / dist, 1.4, 7.5);
+        gl_PointSize = clamp((16.5 * aSeed.z) / dist, 1.2, 6.2);
         gl_Position = projectionMatrix * mv;
       }
     `,
@@ -125,34 +132,34 @@ function buildWorldParticles(worldId, shared) {
         vec2 c = gl_PointCoord - 0.5;
         float d2 = dot(c, c);
         if (d2 > 0.25) discard;
-        float soft = exp(-d2 * 18.0);
-        vec3 col = mix(uPartColor, uPartColor.bgr * 0.8 + vec3(0.2), vTint * 0.35);
-        fragColor = vec4(col * 0.72, soft * vAlpha * 0.55);
+        float soft = exp(-d2 * 19.0);
+        vec3 col = mix(uPartColor, uPartColor.bgr * 0.7 + vec3(0.22), vTint * 0.30);
+        fragColor = vec4(col * 0.72, soft * vAlpha * 0.52);
       }
     `,
   });
 
   const pts = new THREE.Points(geo, mat);
   pts.frustumCulled = false;
-  pts.renderOrder = 4;
+  pts.renderOrder = 5;
   return pts;
 }
 
 const WORLD_TEXTURE_SETS = {
   mall: {
     base: './media/textures/mall',
-    pbr: ['terrazzo', 'plaster', 'shutter', 'concrete'],
-    cards: ['card_palm'],
+    pbr: ['terrazzo', 'plaster', 'shutter', 'concrete', 'ceiling'],
+    cards: ['card_palm', 'card_ivy', 'decal_graffiti', 'signs'],
   },
   club: {
     base: './media/textures/club',
-    pbr: ['marble', 'velvet', 'walnut', 'carpet'],
-    cards: [],
+    pbr: ['marble', 'velvet', 'walnut', 'carpet', 'deco_mural'],
+    cards: ['onyx', 'neon_script'],
   },
   london: {
     base: './media/textures/london',
-    pbr: ['cobbles', 'brick', 'rubble', 'sandbag'],
-    cards: [],
+    pbr: ['cobbles', 'brick', 'rubble', 'sandbag', 'limestone', 'wallpaper'],
+    cards: ['signs', 'skyline'],
   },
 };
 
@@ -167,7 +174,7 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
   const texSet = WORLD_TEXTURE_SETS[worldId];
   if (!buildFn || !texSet) throw new Error(`Unknown architectural world: ${worldId}`);
 
-  onProgress('Loading architectural PBR textures', 0.48);
+  onProgress('Loading architectural PBR & decal textures', 0.48);
 
   const loader = new THREE.TextureLoader();
   const maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
@@ -198,13 +205,14 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
     jobs.push(loadTex(`${texSet.base}/${name}_orm.webp`, false, true).then((t) => { tex[`${name}_orm`] = t; }));
   }
   for (const card of texSet.cards) {
-    jobs.push(loadTex(`${texSet.base}/${card}.webp`, true, false).then((t) => { tex[card] = t; }));
+    const rep = card === 'skyline';
+    jobs.push(loadTex(`${texSet.base}/${card}.webp`, true, rep).then((t) => { tex[card] = t; }));
   }
   await Promise.all(jobs);
 
-  onProgress('Constructing world architecture', 0.78);
+  onProgress('Constructing world architecture & UV2 maps', 0.78);
 
-  const data = buildFn();
+  const data = buildFn(640);
   const cfg = data.skyConfig;
   const scene = new THREE.Scene();
   const dummyTex = makeDummyTex();
@@ -216,7 +224,7 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
     uSunColor: { value: new THREE.Vector3(...cfg.sunColor) },
     uTime: { value: 0 },
     uGIMode: { value: 0 },
-    uGIBoost: { value: worldId === 'club' ? 1.18 : 1.02 },
+    uGIBoost: { value: worldId === 'club' ? 2.05 : worldId === 'mall' ? 1.02 : 0.96 },
     uFlashlight: { value: 0.0 },
     uCamPos: { value: new THREE.Vector3() },
     uCamDir: { value: new THREE.Vector3(0, 0, -1) },
@@ -272,31 +280,36 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
   skyMesh.renderOrder = -10;
   scene.add(skyMesh);
 
-  // Material factory strictly <= 10 samplers per shader!
+  // Material profiles (strictly <= 10 samplers!)
   const matProfiles = {
     // Mall
-    terrazzo: { tex: 'terrazzo', rough: 0.34, metal: 0.0, normalScale: 0.72, floorLM: 1.0, wetEdge: 0.25 },
-    plaster:  { tex: 'plaster',  rough: 0.84, metal: 0.0, normalScale: 0.85, floorLM: 0.0 },
-    shutter:  { tex: 'shutter',  rough: 0.44, metal: 0.65, normalScale: 1.15, floorLM: 0.0 },
-    concrete: { tex: 'concrete', rough: 0.76, metal: 0.0, normalScale: 1.05, floorLM: 0.0, wetEdge: 0.35 },
-    accent:   { tex: null,       rough: 0.42, metal: 0.38, normalScale: 0.5, floorLM: 0.0 },
+    terrazzo:   { tex: 'terrazzo',   rough: 0.42, metal: 0.0,  normalScale: 1.05, wetEdge: 0.65, weathering: 0.65 },
+    plaster:    { tex: 'plaster',    rough: 0.88, metal: 0.0,  normalScale: 1.35, weathering: 0.82 },
+    shutter:    { tex: 'shutter',    rough: 0.46, metal: 0.68, normalScale: 1.25, weathering: 0.55 },
+    concrete:   { tex: 'concrete',   rough: 0.80, metal: 0.0,  normalScale: 1.25, wetEdge: 0.45, weathering: 0.78 },
+    ceiling:    { tex: 'ceiling',    rough: 0.90, metal: 0.0,  normalScale: 1.30, weathering: 0.55, doubleSide: true },
+    accent:     { tex: null,         rough: 0.44, metal: 0.52, normalScale: 0.5,  weathering: 0.45 },
+    glass:      { tex: null,         rough: 0.14, metal: 0.10, normalScale: 0.2,  weathering: 0.15 },
     // Club Velour
-    marble:   { tex: 'marble',   rough: 0.18, metal: 0.08, normalScale: 0.45, floorLM: 1.0, clubSparkle: 1.0 },
-    velvet:   { tex: 'velvet',   rough: 0.86, metal: 0.0, normalScale: 1.25, floorLM: 0.0, clubSparkle: 1.0, doubleSide: true },
-    walnut:   { tex: 'walnut',   rough: 0.54, metal: 0.05, normalScale: 1.20, floorLM: 0.0, clubSparkle: 1.0 },
-    carpet:   { tex: 'carpet',   rough: 0.90, metal: 0.0, normalScale: 0.80, floorLM: 1.0, clubSparkle: 1.0 },
-    brass:    { tex: null,       rough: 0.24, metal: 0.88, normalScale: 0.5, floorLM: 0.0, clubSparkle: 1.0 },
-    mirrorball: { tex: null,     rough: 0.08, metal: 0.96, normalScale: 0.2, floorLM: 0.0 },
+    marble:     { tex: 'marble',     rough: 0.14, metal: 0.06, normalScale: 0.45, clubSparkle: 1.0, weathering: 0.0 },
+    velvet:     { tex: 'velvet',     rough: 0.86, metal: 0.0,  normalScale: 1.35, clubSparkle: 1.0, doubleSide: true, weathering: 0.0 },
+    walnut:     { tex: 'walnut',     rough: 0.44, metal: 0.05, normalScale: 1.35, clubSparkle: 1.0, weathering: 0.0 },
+    carpet:     { tex: 'carpet',     rough: 0.90, metal: 0.0,  normalScale: 0.90, clubSparkle: 1.0, weathering: 0.0 },
+    deco_mural: { tex: 'deco_mural', rough: 0.36, metal: 0.62, normalScale: 1.35, clubSparkle: 1.0, weathering: 0.0 },
+    brass:      { tex: null,         rough: 0.20, metal: 0.92, normalScale: 0.4,  clubSparkle: 1.0, weathering: 0.0 },
+    bottle:     { tex: null,         rough: 0.08, metal: 0.14, normalScale: 0.2,  clubSparkle: 0.5, weathering: 0.0 },
+    mirrorball: { tex: null,         rough: 0.06, metal: 0.98, normalScale: 0.2,  weathering: 0.0 },
     // London 1940
-    cobbles:  { tex: 'cobbles',  rough: 0.42, metal: 0.0, normalScale: 1.25, floorLM: 1.0, wetEdge: 0.88 },
-    brick:    { tex: 'brick',    rough: 0.86, metal: 0.0, normalScale: 1.25, floorLM: 0.0, wetEdge: 0.25 },
-    rubble:   { tex: 'rubble',   rough: 0.88, metal: 0.0, normalScale: 1.30, floorLM: 1.0, wetEdge: 0.22 },
-    sandbag:  { tex: 'sandbag',  rough: 0.92, metal: 0.0, normalScale: 1.35, floorLM: 0.0 },
-    stone:    { tex: 'brick',    rough: 0.78, metal: 0.0, normalScale: 0.62, floorLM: 0.0, wetEdge: 0.30 },
-    timber:   { tex: null,       rough: 0.88, metal: 0.0, normalScale: 0.6, floorLM: 0.0 },
-    rediron:  { tex: null,       rough: 0.32, metal: 0.45, normalScale: 0.5, floorLM: 0.0, wetEdge: 0.35 },
-    // Emissive tubes / backlit bar / embers
-    emissive: { tex: null, emissive: 1.0, emissiveGain: worldId === 'club' ? 0.36 : worldId === 'london' ? 0.32 : 0.42 },
+    cobbles:    { tex: 'cobbles',    rough: 0.38, metal: 0.0,  normalScale: 1.45, wetEdge: 0.95, weathering: 0.68 },
+    brick:      { tex: 'brick',      rough: 0.88, metal: 0.0,  normalScale: 1.40, wetEdge: 0.28, weathering: 0.85 },
+    limestone:  { tex: 'limestone',  rough: 0.82, metal: 0.0,  normalScale: 1.45, wetEdge: 0.30, weathering: 0.85 },
+    wallpaper:  { tex: 'wallpaper',  rough: 0.88, metal: 0.0,  normalScale: 1.35, weathering: 0.70 },
+    rubble:     { tex: 'rubble',     rough: 0.90, metal: 0.0,  normalScale: 1.45, wetEdge: 0.32, weathering: 0.72 },
+    sandbag:    { tex: 'sandbag',    rough: 0.94, metal: 0.0,  normalScale: 1.45, weathering: 0.62 },
+    timber:     { tex: null,         rough: 0.90, metal: 0.0,  normalScale: 0.6,  weathering: 0.55 },
+    rediron:    { tex: null,         rough: 0.28, metal: 0.50, normalScale: 0.5,  wetEdge: 0.35, weathering: 0.35 },
+    // Emissive tubes / embers
+    emissive:   { tex: null, emissive: 1.0, emissiveGain: worldId === 'club' ? 0.38 : worldId === 'london' ? 0.30 : 0.44 },
   };
 
   let mirrorBallMesh = null;
@@ -306,9 +319,10 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
     if (!bucket.arrays.indices.length) continue;
     const geo = arraysToGeo(bucket.arrays);
 
+    // A. Botanical Alpha-Tested Foliage (Mall Palms & Cascading Ivy Vines!)
     if (bucket.foliage) {
-      // Botanical palm foliage using crisp alpha-tested foliage shader (7 samplers!)
-      const cardTex = tex.card_palm || dummyTex;
+      const cardTex = tex[bucket.foliageCard || 'card_palm'] || dummyTex;
+      const isIvy = bucket.foliageCard === 'card_ivy';
       const mat = new THREE.ShaderMaterial({
         glslVersion: THREE.GLSL3,
         side: THREE.DoubleSide,
@@ -316,13 +330,13 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
         uniforms: {
           ...shared,
           uMap: { value: cardTex },
-          uAlphaCutoff: { value: 0.34 },
-          uTranslucency: { value: 0.52 },
-          uSssTint: { value: new THREE.Vector3(0.95, 1.32, 0.48) },
-          uRoughness: { value: 0.48 },
-          uWindAmp: { value: 0.025 }, // Subtle indoor draft sway!
+          uAlphaCutoff: { value: isIvy ? 0.38 : 0.34 },
+          uTranslucency: { value: isIvy ? 0.42 : 0.52 },
+          uSssTint: { value: new THREE.Vector3(0.88, 1.25, 0.44) },
+          uRoughness: { value: 0.44 },
+          uWindAmp: { value: isIvy ? 0.018 : 0.025 },
           uWindFreq: { value: 0.75 },
-          uHanging: { value: 0.0 },
+          uHanging: { value: isIvy ? 1.0 : 0.0 },
           uButterfly: { value: 0.0 },
         },
         vertexShader: FOLIAGE_VERT,
@@ -334,10 +348,10 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
         uniforms: {
           uTime: shared.uTime,
           uMap: { value: cardTex },
-          uAlphaCutoff: { value: 0.34 },
-          uWindAmp: { value: 0.025 },
+          uAlphaCutoff: { value: isIvy ? 0.38 : 0.34 },
+          uWindAmp: { value: isIvy ? 0.018 : 0.025 },
           uWindFreq: { value: 0.75 },
-          uHanging: { value: 0.0 },
+          uHanging: { value: isIvy ? 1.0 : 0.0 },
         },
         vertexShader: FOLIAGE_DEPTH_VERT,
         fragmentShader: FOLIAGE_DEPTH_FRAG,
@@ -348,12 +362,114 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
       continue;
     }
 
-    const prof = matProfiles[bucket.material] || { tex: null, rough: 0.7, metal: 0.0, normalScale: 0.8, floorLM: 0.0 };
+    // B. Photographic Lit Decals (Graffiti tags, 90s Mall Signage, 1940 London ARP/Shop Enamel Signs!)
+    if (bucket.decal) {
+      const mapTex = tex[bucket.decalTex] || dummyTex;
+      const isOverlay = bucket.decalTransparent !== false;
+      const mat = new THREE.ShaderMaterial({
+        glslVersion: THREE.GLSL3,
+        side: bucket.doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+        vertexColors: true,
+        transparent: isOverlay,
+        depthWrite: !isOverlay,
+        polygonOffset: isOverlay,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+        uniforms: {
+          uMap: { value: mapTex },
+          uProbeSH0: shared.uProbeSH0,
+          uProbeSHX: shared.uProbeSHX,
+          uProbeSHY: shared.uProbeSHY,
+          uProbeSHZ: shared.uProbeSHZ,
+          uShadowMap: shared.uShadowMap,
+          uProbeMin: shared.uProbeMin,
+          uProbeMax: shared.uProbeMax,
+          uShadowMatrix: shared.uShadowMatrix,
+          uSunDir: shared.uSunDir,
+          uSunColor: shared.uSunColor,
+          uCamPos: shared.uCamPos,
+          uFogCool: shared.uFogCool,
+          uFogWarm: shared.uFogWarm,
+          uFogDensity: shared.uFogDensity,
+          uGIBoost: shared.uGIBoost,
+          uWaterY: shared.uWaterY,
+          uClipWater: shared.uClipWater,
+          uAlphaCutoff: { value: isOverlay ? 0.08 : 0.0 },
+          uOpacity: { value: bucket.opacity ?? 0.96 },
+          uRoughness: { value: bucket.roughness ?? 0.55 },
+        },
+        vertexShader: DECAL_VERT,
+        fragmentShader: DECAL_FRAG,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      if (isOverlay) mesh.renderOrder = 3;
+      scene.add(mesh);
+      continue;
+    }
+
+    // C. Textured HDR Emissive Panels (Club backlit honey-amber onyx slab & cursive "Club Velour" neon!)
+    if (bucket.emissiveTex) {
+      const mapTex = tex[bucket.emissiveTex] || dummyTex;
+      const blackKey = !!bucket.blackKey;
+      const mat = new THREE.ShaderMaterial({
+        glslVersion: THREE.GLSL3,
+        side: THREE.DoubleSide,
+        vertexColors: true,
+        transparent: blackKey,
+        depthWrite: !blackKey,
+        blending: blackKey ? THREE.AdditiveBlending : THREE.NormalBlending,
+        uniforms: {
+          uMap: { value: mapTex },
+          uCamPos: shared.uCamPos,
+          uSunDir: shared.uSunDir,
+          uFogCool: shared.uFogCool,
+          uFogWarm: shared.uFogWarm,
+          uFogDensity: shared.uFogDensity,
+          uWaterY: shared.uWaterY,
+          uClipWater: shared.uClipWater,
+          uGain: { value: bucket.gain ?? 2.4 },
+          uBlackKey: { value: blackKey ? 1.0 : 0.0 },
+        },
+        vertexShader: DECAL_VERT,
+        fragmentShader: EMISSIVE_TEX_FRAG,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      if (blackKey) mesh.renderOrder = 4;
+      scene.add(mesh);
+      continue;
+    }
+
+    // D. Panoramic Distant Cityscape Backdrop (London 1940 St. Paul's & Blitz Smoke Horizon!)
+    if (bucket.skyline) {
+      const mapTex = tex[bucket.skylineTex || 'skyline'] || dummyTex;
+      const mat = new THREE.ShaderMaterial({
+        glslVersion: THREE.GLSL3,
+        side: THREE.DoubleSide,
+        vertexColors: true,
+        transparent: true,
+        depthWrite: false,
+        uniforms: {
+          uMap: { value: mapTex },
+          uGain: { value: bucket.gain ?? 1.25 },
+          uWaterY: shared.uWaterY,
+          uClipWater: shared.uClipWater,
+        },
+        vertexShader: DECAL_VERT,
+        fragmentShader: SKYLINE_FRAG,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.renderOrder = -5;
+      scene.add(mesh);
+      continue;
+    }
+
+    // E. Main Architectural PBR + Per-Surface UV2 C++ Lightmap + Weathering Shader (10 samplers!)
+    const prof = matProfiles[bucket.material] || { tex: null, rough: 0.72, metal: 0.0, normalScale: 0.85, weathering: 0.4 };
     const useTex = prof.tex && tex[`${prof.tex}_albedo`] ? 1.0 : 0.0;
 
     const mat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
-      side: prof.doubleSide ? THREE.DoubleSide : THREE.FrontSide,
+      side: (prof.doubleSide || bucket.doubleSide) ? THREE.DoubleSide : THREE.FrontSide,
       vertexColors: true,
       uniforms: {
         uSunDir: shared.uSunDir,
@@ -389,11 +505,12 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
         uNormalScale: { value: prof.normalScale ?? 0.9 },
         uRoughnessBase: { value: prof.rough ?? 0.7 },
         uMetalness: { value: prof.metal ?? 0.0 },
-        uUseFloorLM: { value: prof.floorLM ?? 0.0 },
+        uUseFloorLM: { value: 0.0 },
         uEmissive: { value: prof.emissive ?? 0.0 },
         uEmissiveGain: { value: prof.emissiveGain ?? 0.4 },
         uClipWater: shared.uClipWater,
         uWetEdge: { value: prof.wetEdge ?? 0.0 },
+        uWeathering: { value: prof.weathering ?? 0.0 },
         uClubSparkle: { value: prof.clubSparkle ?? 0.0 },
       },
       vertexShader: ARCH_VERT,
@@ -412,7 +529,7 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
     if (bucket.castShadow) shadowCasters.push({ mesh, depthMat: solidDepthMat });
   }
 
-  // 2. Real-Time Planar Reflection Surface (Mall rain fountain, Club black marble mirror, London puddles)
+  // 2. Real-Time Planar Reflection Surface (organic dark rainwater puddles / black marble mirror)
   const waterMat = new THREE.ShaderMaterial({
     glslVersion: THREE.GLSL3,
     transparent: true,
@@ -438,11 +555,11 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
       uShadowMatrix: shared.uShadowMatrix,
       uPlanarRefl: shared.uPlanarRefl,
       uMirrorMode: { value: data.isMirrorFloor ? 1.0 : 0.0 },
-      uReflStrength: { value: data.isMirrorFloor ? 0.90 : worldId === 'london' ? 0.88 : 0.86 },
+      uReflStrength: { value: data.isMirrorFloor ? 0.94 : worldId === 'london' ? 0.92 : 0.92 },
       uWaterTint: {
         value: worldId === 'london'
-          ? new THREE.Vector3(0.022, 0.026, 0.032)
-          : new THREE.Vector3(0.014, 0.042, 0.044),
+          ? new THREE.Vector3(0.012, 0.015, 0.020)
+          : new THREE.Vector3(0.009, 0.022, 0.024),
       },
     },
     vertexShader: REFLECT_VERT,
@@ -452,7 +569,7 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
   waterMesh.renderOrder = 2;
   scene.add(waterMesh);
 
-  // 3. Atmospheric Particles (Mall dust / Club bokeh sparkles / London dawn ash)
+  // 3. Atmospheric Particles
   const pollenPts = buildWorldParticles(worldId, shared);
   scene.add(pollenPts);
 
@@ -462,12 +579,10 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
     }
     if (emissiveMatRef) {
       if (worldId === 'mall') {
-        // Subtle dying-ballast buzz flicker on 90s mall neon
-        const flick = 0.94 + 0.06 * Math.sin(t * 23.0) * Math.sin(t * 7.3);
-        emissiveMatRef.uniforms.uEmissiveGain.value = 0.42 * flick;
+        const flick = 0.93 + 0.07 * Math.sin(t * 23.0) * Math.sin(t * 7.3);
+        emissiveMatRef.uniforms.uEmissiveGain.value = 0.44 * flick;
       } else if (worldId === 'london') {
-        // Gentle breathing coal ember pulse in the rubble hearth
-        emissiveMatRef.uniforms.uEmissiveGain.value = 0.28 + 0.08 * Math.sin(t * 2.4) * Math.cos(t * 1.1);
+        emissiveMatRef.uniforms.uEmissiveGain.value = 0.26 + 0.07 * Math.sin(t * 2.4) * Math.cos(t * 1.1);
       }
     }
   }

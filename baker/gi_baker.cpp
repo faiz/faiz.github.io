@@ -89,12 +89,24 @@ struct RawTri {
 };
 static_assert(sizeof(RawTri) == 56);
 
+struct RawTriV3 {
+    float v0[3], v1[3], v2[3];
+    float albedo[3];
+    float transmittance;
+    uint32_t flags;
+    float lmUv0[2], lmUv1[2], lmUv2[2];
+};
+static_assert(sizeof(RawTriV3) == 80);
+
 struct Tri {
     Vec3 v0, e1, e2, n;
     Vec3 albedo;
     float area;
     float transmittance;
     uint32_t flags;
+    float lmUv0[2] = {-1.0f, -1.0f};
+    float lmUv1[2] = {-1.0f, -1.0f};
+    float lmUv2[2] = {-1.0f, -1.0f};
 };
 
 struct EmissiveLight {
@@ -552,7 +564,7 @@ static Vec3 sampleEmissiveNEE(const BVH& bvh, const Vec3& p, const Vec3& n, Rng&
 }
 
 // Multi-bounce Monte Carlo radiance trace along ray `startRay` (bounces 1..4)
-static Vec3 traceRadiance(const BVH& bvh, const Ray& startRay, const SceneEnv& env, Rng& rng, int maxBounces = 4, bool collectFirstEmissive = true) {
+static Vec3 traceRadiance(const BVH& bvh, const Ray& startRay, const SceneEnv& env, Rng& rng, int maxBounces = 4, bool collectFirstEmissive = true, float bounceBoost = 1.26f) {
     Vec3 radiance(0, 0, 0);
     Vec3 throughput(1, 1, 1);
     Ray ray = startRay;
@@ -615,7 +627,7 @@ static Vec3 traceRadiance(const BVH& bvh, const Ray& startRay, const SceneEnv& e
         } else {
             nextDir = sampleCosineHemisphere(n, rng.nextFloat(), rng.nextFloat());
             nextOrigin = p + n * 0.022f;
-            throughput = throughput * (tr.albedo * 1.26f);
+            throughput = throughput * (tr.albedo * bounceBoost);
         }
 
         if (bounce >= 1) {
@@ -637,6 +649,15 @@ struct TerrainSample {
     float px, py, pz, nx, ny, nz;
 };
 
+static inline float distPointSeg2D(float px, float py, float ax, float ay, float bx, float by, float& outT) {
+    float abx = bx - ax, aby = by - ay;
+    float d2 = abx * abx + aby * aby;
+    float t = d2 > 1e-10f ? clampf(((px - ax) * abx + (py - ay) * aby) / d2, 0.0f, 1.0f) : 0.0f;
+    outT = t;
+    float cx = ax + abx * t - px, cy = ay + aby * t - py;
+    return std::sqrt(cx * cx + cy * cy);
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::cerr << "Usage: gi_baker <scene.bin> <outDir>\n";
@@ -654,6 +675,7 @@ int main(int argc, char** argv) {
 
     uint32_t magic = 0, numTris = 0, lmRes = 0;
     SceneEnv env;
+    bool isV3 = false;
     in.read(reinterpret_cast<char*>(&magic), 4);
 
     if (magic == 0x53594C56u) {
@@ -667,8 +689,9 @@ int main(int argc, char** argv) {
         in.read(reinterpret_cast<char*>(&env.waterY), 4);
         in.read(reinterpret_cast<char*>(&lmRes), 4);
         in.read(reinterpret_cast<char*>(reserved), 16);
-    } else if (magic == 0x53594C32u) {
-        // V2 'SYL2' 160-byte header
+    } else if (magic == 0x53594C32u || magic == 0x53594C33u) {
+        isV3 = (magic == 0x53594C33u);
+        // V2 'SYL2' or V3 'SYL3' 160-byte header
         uint32_t px, py, pz, sppF, sppP;
         in.read(reinterpret_cast<char*>(&numTris), 4);
         in.read(reinterpret_cast<char*>(&lmRes), 4);
@@ -700,31 +723,57 @@ int main(int argc, char** argv) {
     }
     env.sunDir = normalize(env.sunDir);
 
-    std::vector<RawTri> rawTris(numTris);
-    in.read(reinterpret_cast<char*>(rawTris.data()), std::streamsize(numTris) * sizeof(RawTri));
-
-    std::vector<TerrainSample> lmGrid(lmRes * lmRes);
-    in.read(reinterpret_cast<char*>(lmGrid.data()), std::streamsize(lmRes) * lmRes * sizeof(TerrainSample));
-    in.close();
-
     std::vector<Tri> tris;
     tris.reserve(numTris);
-    for (uint32_t i = 0; i < numTris; i++) {
-        const RawTri& rt = rawTris[i];
-        Tri tr;
-        tr.v0 = {rt.v0[0], rt.v0[1], rt.v0[2]};
-        Vec3 v1 = {rt.v1[0], rt.v1[1], rt.v1[2]};
-        Vec3 v2 = {rt.v2[0], rt.v2[1], rt.v2[2]};
-        tr.e1 = v1 - tr.v0;
-        tr.e2 = v2 - tr.v0;
-        Vec3 cr = cross(tr.e1, tr.e2);
-        float crLen = length(cr);
-        tr.area = 0.5f * crLen;
-        tr.n = crLen > 1e-8f ? cr * (1.0f / crLen) : Vec3(0, 1, 0);
-        tr.albedo = {rt.albedo[0], rt.albedo[1], rt.albedo[2]};
-        tr.transmittance = rt.transmittance;
-        tr.flags = rt.flags;
-        tris.push_back(tr);
+    std::vector<TerrainSample> lmGrid;
+
+    if (isV3) {
+        std::vector<RawTriV3> rawTris(numTris);
+        in.read(reinterpret_cast<char*>(rawTris.data()), std::streamsize(numTris) * sizeof(RawTriV3));
+        in.close();
+        for (uint32_t i = 0; i < numTris; i++) {
+            const RawTriV3& rt = rawTris[i];
+            Tri tr;
+            tr.v0 = {rt.v0[0], rt.v0[1], rt.v0[2]};
+            Vec3 v1 = {rt.v1[0], rt.v1[1], rt.v1[2]};
+            Vec3 v2 = {rt.v2[0], rt.v2[1], rt.v2[2]};
+            tr.e1 = v1 - tr.v0;
+            tr.e2 = v2 - tr.v0;
+            Vec3 cr = cross(tr.e1, tr.e2);
+            float crLen = length(cr);
+            tr.area = 0.5f * crLen;
+            tr.n = crLen > 1e-8f ? cr * (1.0f / crLen) : Vec3(0, 1, 0);
+            tr.albedo = {rt.albedo[0], rt.albedo[1], rt.albedo[2]};
+            tr.transmittance = rt.transmittance;
+            tr.flags = rt.flags;
+            tr.lmUv0[0] = rt.lmUv0[0]; tr.lmUv0[1] = rt.lmUv0[1];
+            tr.lmUv1[0] = rt.lmUv1[0]; tr.lmUv1[1] = rt.lmUv1[1];
+            tr.lmUv2[0] = rt.lmUv2[0]; tr.lmUv2[1] = rt.lmUv2[1];
+            tris.push_back(tr);
+        }
+    } else {
+        std::vector<RawTri> rawTris(numTris);
+        in.read(reinterpret_cast<char*>(rawTris.data()), std::streamsize(numTris) * sizeof(RawTri));
+        lmGrid.resize(lmRes * lmRes);
+        in.read(reinterpret_cast<char*>(lmGrid.data()), std::streamsize(lmRes) * lmRes * sizeof(TerrainSample));
+        in.close();
+        for (uint32_t i = 0; i < numTris; i++) {
+            const RawTri& rt = rawTris[i];
+            Tri tr;
+            tr.v0 = {rt.v0[0], rt.v0[1], rt.v0[2]};
+            Vec3 v1 = {rt.v1[0], rt.v1[1], rt.v1[2]};
+            Vec3 v2 = {rt.v2[0], rt.v2[1], rt.v2[2]};
+            tr.e1 = v1 - tr.v0;
+            tr.e2 = v2 - tr.v0;
+            Vec3 cr = cross(tr.e1, tr.e2);
+            float crLen = length(cr);
+            tr.area = 0.5f * crLen;
+            tr.n = crLen > 1e-8f ? cr * (1.0f / crLen) : Vec3(0, 1, 0);
+            tr.albedo = {rt.albedo[0], rt.albedo[1], rt.albedo[2]};
+            tr.transmittance = rt.transmittance;
+            tr.flags = rt.flags;
+            tris.push_back(tr);
+        }
     }
 
     BVH bvh;
@@ -737,160 +786,439 @@ int main(int argc, char** argv) {
     unsigned numThreads = std::max(1u, std::thread::hardware_concurrency());
     const bool hasSun = (env.sunColor.x + env.sunColor.y + env.sunColor.z) > 0.001f;
     const bool hasEmissives = !bvh.lights.empty();
+    const float bounceBoost = isV3 ? 1.06f : 1.26f;
 
     // =========================================================================
-    // PASS 1: Floor / Ground Multi-Bounce HDR Lightmap + Bent Normals
+    // PASS 1: Per-Surface UV2 HDR Lightmap + Local AO (V3) OR Floor Lightmap (V1/V2)
     // =========================================================================
     const int W = int(lmRes), H = int(lmRes);
     const int FLOOR_SPP = env.sppFloor;
-    std::vector<Vec3> irrRaw(W * H);
-    std::vector<float> skyVisRaw(W * H);
-    std::vector<Vec3> bentDirRaw(W * H);
-    std::vector<float> sunHintRaw(W * H);
 
-    {
-        std::atomic<int> nextRow{0};
-        auto worker = [&]() {
-            while (true) {
-                int y = nextRow.fetch_add(1);
-                if (y >= H) break;
-                for (int x = 0; x < W; x++) {
+    if (isV3) {
+        std::vector<Vec3> gPos(W * H, Vec3(0, 0, 0));
+        std::vector<Vec3> gNorm(W * H, Vec3(0, 1, 0));
+        std::vector<uint8_t> gState(W * H, 0); // 0=empty, 1=conservative border, 2=exact interior
+        std::vector<float> gEdgeDist(W * H, 1e9f);
+
+        // Conservative 2D UV2 Triangle Rasterization into Atlas G-Buffer
+        for (const Tri& tr : bvh.tris) {
+            if (tr.lmUv0[0] < 0.0f || tr.lmUv1[0] < 0.0f || tr.lmUv2[0] < 0.0f) continue;
+            float ax = tr.lmUv0[0] * W, ay = tr.lmUv0[1] * H;
+            float bx = tr.lmUv1[0] * W, by = tr.lmUv1[1] * H;
+            float cx = tr.lmUv2[0] * W, cy = tr.lmUv2[1] * H;
+
+            float denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+            if (std::abs(denom) < 1e-7f) continue;
+            float invDen = 1.0f / denom;
+
+            int minX = std::max(0, int(std::floor(std::min({ax, bx, cx}))) - 1);
+            int maxX = std::min(W - 1, int(std::ceil(std::max({ax, bx, cx}))) + 1);
+            int minY = std::max(0, int(std::floor(std::min({ay, by, cy}))) - 1);
+            int maxY = std::min(H - 1, int(std::ceil(std::max({ay, by, cy}))) + 1);
+
+            for (int y = minY; y <= maxY; y++) {
+                float py = y + 0.5f;
+                for (int x = minX; x <= maxX; x++) {
+                    float px = x + 0.5f;
                     int idx = y * W + x;
-                    const TerrainSample& s = lmGrid[idx];
-                    Vec3 pos(s.px, s.py, s.pz);
-                    Vec3 norm = normalize(Vec3(s.nx, s.ny, s.nz));
-                    Vec3 orig = pos + norm * env.floorClearance;
-                    Rng rng(uint64_t(idx) * 1973ULL + 9277ULL);
+                    float w0 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) * invDen;
+                    float w1 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) * invDen;
+                    float w2 = 1.0f - w0 - w1;
 
-                    Vec3 irrSum(0, 0, 0);
-                    Vec3 bentSum(0, 0, 0);
-                    float skyHits = 0.0f;
-
-                    // Explicit direct emissive NEE onto the floor for razor-sharp neon/ember pools!
-                    if (hasEmissives) {
-                        Vec3 directE = sampleEmissiveNEE(bvh, orig, norm, rng, 6);
-                        irrSum += directE * float(FLOOR_SPP);
-                    }
-
-                    int sxCount = 8;
-                    int syCount = std::max(1, FLOOR_SPP / sxCount);
-                    for (int k = 0; k < FLOOR_SPP; k++) {
-                        int sx = k % sxCount, sy = (k / sxCount) % syCount;
-                        float u1 = (sx + rng.nextFloat()) / float(sxCount);
-                        float u2 = (sy + rng.nextFloat()) / float(syCount);
-                        Vec3 dir = sampleCosineHemisphere(norm, u1, u2);
-                        Hit h0 = bvh.trace(Ray(orig, dir), rng, 150.0f);
-                        Vec3 L;
-                        if (h0.triIdx < 0) {
-                            L = evalSky(dir, env);
-                            skyHits += 1.0f;
-                            bentSum += dir * (0.35f + 0.65f * (L.x + L.y + L.z));
-                        } else {
-                            // Avoid double-counting direct emissive hits since NEE handled direct emissive above!
-                            L = traceRadiance(bvh, Ray(orig, dir), env, rng, 4, !hasEmissives);
-                            float lum = L.x * 0.299f + L.y * 0.587f + L.z * 0.114f;
-                            bentSum += dir * (0.15f + lum * 1.4f);
+                    if (w0 >= -1e-4f && w1 >= -1e-4f && w2 >= -1e-4f) {
+                        float b1 = clampf(w1, 0.0f, 1.0f);
+                        float b2 = clampf(w2, 0.0f, 1.0f);
+                        gPos[idx] = tr.v0 + tr.e1 * b1 + tr.e2 * b2;
+                        gNorm[idx] = tr.n;
+                        gState[idx] = 2;
+                        gEdgeDist[idx] = 0.0f;
+                    } else if (gState[idx] < 2) {
+                        // Conservative 1.15-texel border expansion clamped to closest triangle edge
+                        float t01, t12, t20;
+                        float d01 = distPointSeg2D(px, py, ax, ay, bx, by, t01);
+                        float d12 = distPointSeg2D(px, py, bx, by, cx, cy, t12);
+                        float d20 = distPointSeg2D(px, py, cx, cy, ax, ay, t20);
+                        float bestD = d01, b1 = t01, b2 = 0.0f;
+                        if (d12 < bestD) { bestD = d12; b1 = 1.0f - t12; b2 = t12; }
+                        if (d20 < bestD) { bestD = d20; b1 = 0.0f; b2 = 1.0f - t20; }
+                        if (bestD <= 1.25f && bestD < gEdgeDist[idx]) {
+                            gPos[idx] = tr.v0 + tr.e1 * b1 + tr.e2 * b2;
+                            gNorm[idx] = tr.n;
+                            gState[idx] = 1;
+                            gEdgeDist[idx] = bestD;
                         }
-                        irrSum += L;
                     }
-
-                    float sunVis = 0.0f;
-                    if (hasSun) {
-                        for (int k = 0; k < 8; k++) {
-                            Vec3 jd = normalize(env.sunDir + Vec3(rng.nextFloat() - 0.5f, rng.nextFloat() - 0.5f, rng.nextFloat() - 0.5f) * 0.045f);
-                            Vec3 vt = bvh.traceSunTransmittance(Ray(orig, jd), rng);
-                            sunVis += (vt.x * 0.3f + vt.y * 0.55f + vt.z * 0.15f);
-                        }
-                        sunVis /= 8.0f;
-                    }
-
-                    irrRaw[idx] = irrSum * (1.0f / float(FLOOR_SPP));
-                    skyVisRaw[idx] = skyHits / float(FLOOR_SPP);
-                    bentDirRaw[idx] = length(bentSum) > 1e-5f ? normalize(bentSum) : norm;
-                    sunHintRaw[idx] = sunVis;
                 }
             }
-        };
-        std::vector<std::thread> pool;
-        for (unsigned t = 0; t < numThreads; t++) pool.emplace_back(worker);
-        for (auto& th : pool) th.join();
-    }
+        }
 
-    // 2-pass edge-preserving bilateral spatial denoiser
-    std::vector<Vec3> irrDenoised = irrRaw;
-    std::vector<float> skyDenoised = skyVisRaw;
-    std::vector<Vec3> bentDenoised = bentDirRaw;
-    for (int pass = 0; pass < 2; pass++) {
-        int rad = pass == 0 ? 2 : 1;
-        const auto& srcI = (pass == 0) ? irrRaw : irrDenoised;
-        const auto& srcS = (pass == 0) ? skyVisRaw : skyDenoised;
-        const auto& srcB = (pass == 0) ? bentDirRaw : bentDenoised;
-        std::vector<Vec3> dstI(W * H);
-        std::vector<float> dstS(W * H);
-        std::vector<Vec3> dstB(W * H);
-        for (int y = 0; y < H; y++) {
-            for (int x = 0; x < W; x++) {
-                int c = y * W + x;
-                const TerrainSample& sc = lmGrid[c];
-                Vec3 nc(sc.nx, sc.ny, sc.nz);
-                Vec3 sumI(0, 0, 0), sumB(0, 0, 0);
-                float sumS = 0, wSum = 0;
-                for (int dy = -rad; dy <= rad; dy++) {
-                    int ny = std::clamp(y + dy, 0, H - 1);
-                    for (int dx = -rad; dx <= rad; dx++) {
-                        int nx = std::clamp(x + dx, 0, W - 1);
+        int activeTexels = 0;
+        for (uint8_t s : gState) if (s > 0) activeTexels++;
+        std::cout << "[C++ GI Baker] UV2 rasterized " << activeTexels << " / " << (W * H)
+                  << " active atlas texels (" << (100.0 * activeTexels / (W * H)) << "% coverage)\n";
+
+        std::vector<Vec3> irrRaw(W * H, Vec3(0, 0, 0));
+        std::vector<float> aoRaw(W * H, 1.0f);
+        std::vector<float> skyVisRaw(W * H, 0.0f);
+        std::vector<Vec3> bentDirRaw(W * H, Vec3(0, 1, 0));
+
+        {
+            std::atomic<int> nextRow{0};
+            auto worker = [&]() {
+                while (true) {
+                    int y = nextRow.fetch_add(1);
+                    if (y >= H) break;
+                    for (int x = 0; x < W; x++) {
+                        int idx = y * W + x;
+                        if (gState[idx] == 0) continue;
+
+                        Vec3 pos = gPos[idx];
+                        Vec3 norm = gNorm[idx];
+                        Vec3 orig = pos + norm * 0.018f;
+                        Rng rng(uint64_t(idx) * 1973ULL + 9277ULL);
+
+                        Vec3 irrSum(0, 0, 0);
+                        Vec3 bentSum(0, 0, 0);
+                        float aoSum = 0.0f;
+                        float skyHits = 0.0f;
+
+                        if (hasEmissives) {
+                            Vec3 directE = sampleEmissiveNEE(bvh, orig, norm, rng, 8);
+                            irrSum += directE * float(FLOOR_SPP);
+                        }
+
+                        int sxCount = 8;
+                        int syCount = std::max(1, FLOOR_SPP / sxCount);
+                        for (int k = 0; k < FLOOR_SPP; k++) {
+                            int sx = k % sxCount, sy = (k / sxCount) % syCount;
+                            float u1 = (sx + rng.nextFloat()) / float(sxCount);
+                            float u2 = (sy + rng.nextFloat()) / float(syCount);
+                            Vec3 dir = sampleCosineHemisphere(norm, u1, u2);
+                            Hit h0 = bvh.trace(Ray(orig, dir), rng, 150.0f);
+
+                            // Ray-traced local crevice Ambient Occlusion (0.04m .. 1.95m)
+                            float tHit = (h0.triIdx >= 0) ? h0.t : 100.0f;
+                            float aoT = clampf((tHit - 0.04f) / 1.91f, 0.0f, 1.0f);
+                            aoSum += aoT * aoT * (3.0f - 2.0f * aoT);
+
+                            Vec3 L;
+                            if (h0.triIdx < 0) {
+                                L = evalSky(dir, env);
+                                skyHits += 1.0f;
+                                bentSum += dir * (0.35f + 0.65f * (L.x + L.y + L.z));
+                            } else {
+                                L = traceRadiance(bvh, Ray(orig, dir), env, rng, 4, !hasEmissives, bounceBoost);
+                                float lum = L.x * 0.299f + L.y * 0.587f + L.z * 0.114f;
+                                bentSum += dir * (0.15f + lum * 1.4f);
+                            }
+                            irrSum += L;
+                        }
+
+                        float invSPP = 1.0f / float(FLOOR_SPP);
+                        irrRaw[idx] = irrSum * invSPP;
+                        aoRaw[idx] = clampf(aoSum * invSPP, 0.12f, 1.0f);
+                        skyVisRaw[idx] = skyHits * invSPP;
+                        bentDirRaw[idx] = length(bentSum) > 1e-5f ? normalize(bentSum) : norm;
+                    }
+                }
+            };
+            std::vector<std::thread> pool;
+            for (unsigned t = 0; t < numThreads; t++) pool.emplace_back(worker);
+            for (auto& th : pool) th.join();
+        }
+
+        // 3-pass Edge-Stopping À-Trous Joint Bilateral Denoiser (Normal + World-Pos aware -> zero seam bleed!)
+        std::vector<Vec3> irrDen = irrRaw;
+        std::vector<float> aoDen = aoRaw;
+        std::vector<float> skyDen = skyVisRaw;
+        std::vector<Vec3> bentDen = bentDirRaw;
+        const int steps[3] = {1, 2, 1};
+        const float kW[3] = {1.0f, 0.65f, 0.25f};
+
+        for (int pass = 0; pass < 3; pass++) {
+            int st = steps[pass];
+            std::vector<Vec3> dstI = irrDen;
+            std::vector<float> dstA = aoDen;
+            std::vector<float> dstS = skyDen;
+            std::vector<Vec3> dstB = bentDen;
+
+            std::atomic<int> nextRow{0};
+            auto denWorker = [&]() {
+                while (true) {
+                    int y = nextRow.fetch_add(1);
+                    if (y >= H) break;
+                    for (int x = 0; x < W; x++) {
+                        int c = y * W + x;
+                        if (gState[c] == 0) continue;
+                        Vec3 pc = gPos[c], nc = gNorm[c];
+                        Vec3 sumI(0, 0, 0), sumB(0, 0, 0);
+                        float sumA = 0, sumS = 0, wSum = 0, wAOSum = 0;
+                        for (int dy = -2; dy <= 2; dy++) {
+                            int ny = y + dy * st;
+                            if (ny < 0 || ny >= H) continue;
+                            float wy = kW[std::abs(dy)];
+                            for (int dx = -2; dx <= 2; dx++) {
+                                int nx = x + dx * st;
+                                if (nx < 0 || nx >= W) continue;
+                                int ni = ny * W + nx;
+                                if (gState[ni] == 0) continue;
+                                float dn = dot(nc, gNorm[ni]);
+                                if (dn < 0.86f) continue;
+                                Vec3 dp = gPos[ni] - pc;
+                                float d2 = dot(dp, dp);
+                                if (d2 > 0.72f) continue;
+                                float wSpat = wy * kW[std::abs(dx)];
+                                float wGeom = std::exp(-d2 * 4.5f) * std::pow(dn, 8.0f);
+                                float w = wSpat * wGeom;
+                                sumI += irrDen[ni] * w;
+                                sumS += skyDen[ni] * w;
+                                sumB += bentDen[ni] * w;
+                                wSum += w;
+
+                                float wAO = wSpat * std::exp(-d2 * 14.0f) * std::pow(dn, 12.0f);
+                                sumA += aoDen[ni] * wAO;
+                                wAOSum += wAO;
+                            }
+                        }
+                        dstI[c] = sumI * (1.0f / std::max(wSum, 1e-5f));
+                        dstS[c] = sumS / std::max(wSum, 1e-5f);
+                        dstB[c] = length(sumB) > 1e-5f ? normalize(sumB) : nc;
+                        dstA[c] = sumA / std::max(wAOSum, 1e-5f);
+                    }
+                }
+            };
+            std::vector<std::thread> pool;
+            for (unsigned t = 0; t < numThreads; t++) pool.emplace_back(denWorker);
+            for (auto& th : pool) th.join();
+
+            irrDen = std::move(dstI);
+            aoDen = std::move(dstA);
+            skyDen = std::move(dstS);
+            bentDen = std::move(dstB);
+        }
+
+        // 5-pass Chart Gutter Dilation so bilinear filtering never pulls black gutter texels!
+        std::vector<uint8_t> dilValid = gState;
+        const int off8[8][2] = {{-1,0},{1,0},{0,-1},{0,1},{-1,-1},{1,-1},{-1,1},{1,1}};
+        for (int it = 0; it < 5; it++) {
+            std::vector<uint8_t> nextV = dilValid;
+            std::vector<Vec3> nextI = irrDen;
+            std::vector<float> nextA = aoDen;
+            std::vector<float> nextS = skyDen;
+            std::vector<Vec3> nextB = bentDen;
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < W; x++) {
+                    int c = y * W + x;
+                    if (dilValid[c] > 0) continue;
+                    Vec3 sI(0, 0, 0), sB(0, 0, 0);
+                    float sA = 0, sS = 0;
+                    int cnt = 0;
+                    for (int k = 0; k < 8; k++) {
+                        int nx = x + off8[k][0], ny = y + off8[k][1];
+                        if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
                         int ni = ny * W + nx;
-                        const TerrainSample& sn = lmGrid[ni];
-                        float dh = std::abs(sn.py - sc.py);
-                        float dn = std::max(0.0f, dot(nc, Vec3(sn.nx, sn.ny, sn.nz)));
-                        float w = std::exp(-(dx * dx + dy * dy) / (2.0f * rad * rad + 0.5f)) *
-                                  std::exp(-dh * 2.5f) * std::pow(dn, 4.0f);
-                        sumI += srcI[ni] * w;
-                        sumS += srcS[ni] * w;
-                        sumB += srcB[ni] * w;
-                        wSum += w;
+                        if (dilValid[ni] > 0) {
+                            sI += irrDen[ni];
+                            sA += aoDen[ni];
+                            sS += skyDen[ni];
+                            sB += bentDen[ni];
+                            cnt++;
+                        }
+                    }
+                    if (cnt > 0) {
+                        float inv = 1.0f / float(cnt);
+                        nextI[c] = sI * inv;
+                        nextA[c] = sA * inv;
+                        nextS[c] = sS * inv;
+                        nextB[c] = length(sB) > 1e-5f ? normalize(sB) : Vec3(0, 1, 0);
+                        nextV[c] = 1;
                     }
                 }
-                float invW = 1.0f / std::max(wSum, 1e-5f);
-                dstI[c] = sumI * invW;
-                dstS[c] = sumS * invW;
-                dstB[c] = length(sumB) > 1e-5f ? normalize(sumB) : nc;
             }
+            dilValid = std::move(nextV);
+            irrDen = std::move(nextI);
+            aoDen = std::move(nextA);
+            skyDen = std::move(nextS);
+            bentDen = std::move(nextB);
         }
-        irrDenoised = std::move(dstI);
-        skyDenoised = std::move(dstS);
-        bentDenoised = std::move(dstB);
-    }
 
-    {
-        std::ofstream out(outDir + "/terrain_gi.bin", std::ios::binary);
-        uint32_t hdr[4] = {0x31494754u /*TGI1*/, uint32_t(W), uint32_t(H), 1u};
-        out.write(reinterpret_cast<char*>(hdr), 16);
+        {
+            std::ofstream out(outDir + "/terrain_gi.bin", std::ios::binary);
+            uint32_t hdr[4] = {0x31494754u /*TGI1*/, uint32_t(W), uint32_t(H), 2u /*V2 UV2 Atlas*/};
+            out.write(reinterpret_cast<char*>(hdr), 16);
 
-        std::vector<uint16_t> halfBuf(W * H * 4);
-        std::vector<uint8_t> bentBuf(W * H * 4);
-        double avgLum = 0.0;
-        for (int i = 0; i < W * H; i++) {
-            halfBuf[i * 4 + 0] = floatToHalf(irrDenoised[i].x);
-            halfBuf[i * 4 + 1] = floatToHalf(irrDenoised[i].y);
-            halfBuf[i * 4 + 2] = floatToHalf(irrDenoised[i].z);
-            halfBuf[i * 4 + 3] = floatToHalf(skyDenoised[i]);
-            avgLum += (irrDenoised[i].x + irrDenoised[i].y + irrDenoised[i].z) / 3.0;
-
-            const Vec3& b = bentDenoised[i];
-            bentBuf[i * 4 + 0] = uint8_t(clampf((b.x * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
-            bentBuf[i * 4 + 1] = uint8_t(clampf((b.y * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
-            bentBuf[i * 4 + 2] = uint8_t(clampf((b.z * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
-            bentBuf[i * 4 + 3] = uint8_t(clampf(sunHintRaw[i] * 255.0f, 0.0f, 255.0f));
+            std::vector<uint16_t> halfBuf(W * H * 4);
+            std::vector<uint8_t> bentBuf(W * H * 4);
+            double avgLum = 0.0, avgAO = 0.0;
+            int cntActive = 0;
+            for (int i = 0; i < W * H; i++) {
+                halfBuf[i * 4 + 0] = floatToHalf(irrDen[i].x);
+                halfBuf[i * 4 + 1] = floatToHalf(irrDen[i].y);
+                halfBuf[i * 4 + 2] = floatToHalf(irrDen[i].z);
+                halfBuf[i * 4 + 3] = floatToHalf(aoDen[i]); // Ray-traced local crevice AO!
+                if (gState[i] > 0) {
+                    avgLum += (irrDen[i].x + irrDen[i].y + irrDen[i].z) / 3.0;
+                    avgAO += aoDen[i];
+                    cntActive++;
+                }
+                const Vec3& b = bentDen[i];
+                bentBuf[i * 4 + 0] = uint8_t(clampf((b.x * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+                bentBuf[i * 4 + 1] = uint8_t(clampf((b.y * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+                bentBuf[i * 4 + 2] = uint8_t(clampf((b.z * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+                bentBuf[i * 4 + 3] = uint8_t(clampf(skyDen[i] * 255.0f, 0.0f, 255.0f));
+            }
+            out.write(reinterpret_cast<char*>(halfBuf.data()), std::streamsize(halfBuf.size()) * 2);
+            out.write(reinterpret_cast<char*>(bentBuf.data()), std::streamsize(bentBuf.size()));
+            std::cout << "[C++ GI Baker] UV2 avg irradiance = " << (avgLum / std::max(cntActive, 1))
+                      << ", avg local AO = " << (avgAO / std::max(cntActive, 1)) << "\n";
         }
-        out.write(reinterpret_cast<char*>(halfBuf.data()), std::streamsize(halfBuf.size()) * 2);
-        out.write(reinterpret_cast<char*>(bentBuf.data()), std::streamsize(bentBuf.size()));
-        std::cout << "[C++ GI Baker] Floor avg irradiance = " << (avgLum / (W * H)) << "\n";
+    } else {
+        std::vector<Vec3> irrRaw(W * H);
+        std::vector<float> skyVisRaw(W * H);
+        std::vector<Vec3> bentDirRaw(W * H);
+        std::vector<float> sunHintRaw(W * H);
+
+        {
+            std::atomic<int> nextRow{0};
+            auto worker = [&]() {
+                while (true) {
+                    int y = nextRow.fetch_add(1);
+                    if (y >= H) break;
+                    for (int x = 0; x < W; x++) {
+                        int idx = y * W + x;
+                        const TerrainSample& s = lmGrid[idx];
+                        Vec3 pos(s.px, s.py, s.pz);
+                        Vec3 norm = normalize(Vec3(s.nx, s.ny, s.nz));
+                        Vec3 orig = pos + norm * env.floorClearance;
+                        Rng rng(uint64_t(idx) * 1973ULL + 9277ULL);
+
+                        Vec3 irrSum(0, 0, 0);
+                        Vec3 bentSum(0, 0, 0);
+                        float skyHits = 0.0f;
+
+                        if (hasEmissives) {
+                            Vec3 directE = sampleEmissiveNEE(bvh, orig, norm, rng, 6);
+                            irrSum += directE * float(FLOOR_SPP);
+                        }
+
+                        int sxCount = 8;
+                        int syCount = std::max(1, FLOOR_SPP / sxCount);
+                        for (int k = 0; k < FLOOR_SPP; k++) {
+                            int sx = k % sxCount, sy = (k / sxCount) % syCount;
+                            float u1 = (sx + rng.nextFloat()) / float(sxCount);
+                            float u2 = (sy + rng.nextFloat()) / float(syCount);
+                            Vec3 dir = sampleCosineHemisphere(norm, u1, u2);
+                            Hit h0 = bvh.trace(Ray(orig, dir), rng, 150.0f);
+                            Vec3 L;
+                            if (h0.triIdx < 0) {
+                                L = evalSky(dir, env);
+                                skyHits += 1.0f;
+                                bentSum += dir * (0.35f + 0.65f * (L.x + L.y + L.z));
+                            } else {
+                                L = traceRadiance(bvh, Ray(orig, dir), env, rng, 4, !hasEmissives, bounceBoost);
+                                float lum = L.x * 0.299f + L.y * 0.587f + L.z * 0.114f;
+                                bentSum += dir * (0.15f + lum * 1.4f);
+                            }
+                            irrSum += L;
+                        }
+
+                        float sunVis = 0.0f;
+                        if (hasSun) {
+                            for (int k = 0; k < 8; k++) {
+                                Vec3 jd = normalize(env.sunDir + Vec3(rng.nextFloat() - 0.5f, rng.nextFloat() - 0.5f, rng.nextFloat() - 0.5f) * 0.045f);
+                                Vec3 vt = bvh.traceSunTransmittance(Ray(orig, jd), rng);
+                                sunVis += (vt.x * 0.3f + vt.y * 0.55f + vt.z * 0.15f);
+                            }
+                            sunVis /= 8.0f;
+                        }
+
+                        irrRaw[idx] = irrSum * (1.0f / float(FLOOR_SPP));
+                        skyVisRaw[idx] = skyHits / float(FLOOR_SPP);
+                        bentDirRaw[idx] = length(bentSum) > 1e-5f ? normalize(bentSum) : norm;
+                        sunHintRaw[idx] = sunVis;
+                    }
+                }
+            };
+            std::vector<std::thread> pool;
+            for (unsigned t = 0; t < numThreads; t++) pool.emplace_back(worker);
+            for (auto& th : pool) th.join();
+        }
+
+        std::vector<Vec3> irrDenoised = irrRaw;
+        std::vector<float> skyDenoised = skyVisRaw;
+        std::vector<Vec3> bentDenoised = bentDirRaw;
+        for (int pass = 0; pass < 2; pass++) {
+            int rad = pass == 0 ? 2 : 1;
+            const auto& srcI = (pass == 0) ? irrRaw : irrDenoised;
+            const auto& srcS = (pass == 0) ? skyVisRaw : skyDenoised;
+            const auto& srcB = (pass == 0) ? bentDirRaw : bentDenoised;
+            std::vector<Vec3> dstI(W * H);
+            std::vector<float> dstS(W * H);
+            std::vector<Vec3> dstB(W * H);
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < W; x++) {
+                    int c = y * W + x;
+                    const TerrainSample& sc = lmGrid[c];
+                    Vec3 nc(sc.nx, sc.ny, sc.nz);
+                    Vec3 sumI(0, 0, 0), sumB(0, 0, 0);
+                    float sumS = 0, wSum = 0;
+                    for (int dy = -rad; dy <= rad; dy++) {
+                        int ny = std::clamp(y + dy, 0, H - 1);
+                        for (int dx = -rad; dx <= rad; dx++) {
+                            int nx = std::clamp(x + dx, 0, W - 1);
+                            int ni = ny * W + nx;
+                            const TerrainSample& sn = lmGrid[ni];
+                            float dh = std::abs(sn.py - sc.py);
+                            float dn = std::max(0.0f, dot(nc, Vec3(sn.nx, sn.ny, sn.nz)));
+                            float w = std::exp(-(dx * dx + dy * dy) / (2.0f * rad * rad + 0.5f)) *
+                                      std::exp(-dh * 2.5f) * std::pow(dn, 4.0f);
+                            sumI += srcI[ni] * w;
+                            sumS += srcS[ni] * w;
+                            sumB += srcB[ni] * w;
+                            wSum += w;
+                        }
+                    }
+                    float invW = 1.0f / std::max(wSum, 1e-5f);
+                    dstI[c] = sumI * invW;
+                    dstS[c] = sumS * invW;
+                    dstB[c] = length(sumB) > 1e-5f ? normalize(sumB) : nc;
+                }
+            }
+            irrDenoised = std::move(dstI);
+            skyDenoised = std::move(dstS);
+            bentDenoised = std::move(dstB);
+        }
+
+        {
+            std::ofstream out(outDir + "/terrain_gi.bin", std::ios::binary);
+            uint32_t hdr[4] = {0x31494754u /*TGI1*/, uint32_t(W), uint32_t(H), 1u};
+            out.write(reinterpret_cast<char*>(hdr), 16);
+
+            std::vector<uint16_t> halfBuf(W * H * 4);
+            std::vector<uint8_t> bentBuf(W * H * 4);
+            double avgLum = 0.0;
+            for (int i = 0; i < W * H; i++) {
+                halfBuf[i * 4 + 0] = floatToHalf(irrDenoised[i].x);
+                halfBuf[i * 4 + 1] = floatToHalf(irrDenoised[i].y);
+                halfBuf[i * 4 + 2] = floatToHalf(irrDenoised[i].z);
+                halfBuf[i * 4 + 3] = floatToHalf(skyDenoised[i]);
+                avgLum += (irrDenoised[i].x + irrDenoised[i].y + irrDenoised[i].z) / 3.0;
+
+                const Vec3& b = bentDenoised[i];
+                bentBuf[i * 4 + 0] = uint8_t(clampf((b.x * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+                bentBuf[i * 4 + 1] = uint8_t(clampf((b.y * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+                bentBuf[i * 4 + 2] = uint8_t(clampf((b.z * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+                bentBuf[i * 4 + 3] = uint8_t(clampf(sunHintRaw[i] * 255.0f, 0.0f, 255.0f));
+            }
+            out.write(reinterpret_cast<char*>(halfBuf.data()), std::streamsize(halfBuf.size()) * 2);
+            out.write(reinterpret_cast<char*>(bentBuf.data()), std::streamsize(bentBuf.size()));
+            std::cout << "[C++ GI Baker] Floor avg irradiance = " << (avgLum / (W * H)) << "\n";
+        }
     }
 
     auto tPass1 = std::chrono::steady_clock::now();
-    std::cout << "[C++ GI Baker] Baked " << W << "x" << H << " floor HDR lightmap in "
-              << std::chrono::duration<double>(tPass1 - tBVH).count() << "s\n";
+    std::cout << "[C++ GI Baker] Baked " << W << "x" << H << (isV3 ? " UV2 atlas HDR lightmap+AO" : " floor HDR lightmap")
+              << " in " << std::chrono::duration<double>(tPass1 - tBVH).count() << "s\n";
 
     // =========================================================================
     // PASS 2: 3D L1 Spherical Harmonics Multi-Bounce GI Probe Volume
@@ -899,12 +1227,13 @@ int main(int argc, char** argv) {
     const Vec3 pMin = env.probeMin;
     const Vec3 pMax = env.probeMax;
     const int PROBE_SPP = env.sppProbe;
-    const bool indoorMode = (env.envFlags & 1u) != 0;
+    const bool indoorMode = isV3 || ((env.envFlags & 1u) != 0);
 
     struct SHProbe { Vec3 c0, cx, cy, cz; };
     std::vector<SHProbe> probes(PX * PY * PZ);
 
     auto lookupGroundY = [&](float wx, float wz) {
+        if (lmGrid.empty()) return 0.0f;
         int ix = std::clamp(int(((wx / env.worldSize) + 0.5f) * W), 0, W - 1);
         int iz = std::clamp(int(((wz / env.worldSize) + 0.5f) * H), 0, H - 1);
         return lmGrid[iz * W + ix].py;
@@ -937,8 +1266,7 @@ int main(int argc, char** argv) {
                             float u1 = (float(k) + rng.nextFloat()) / float(PROBE_SPP);
                             float u2 = std::fmod(float(k) * 0.61803398875f + rng.nextFloat() * 0.08f, 1.0f);
                             Vec3 dir = sampleUniformSphere(u1, u2);
-                            // Collect direct emissive hits for probes so SH directionality points straight at neon tubes & embers!
-                            Vec3 L = traceRadiance(bvh, Ray(pos, dir), env, rng, 4, true);
+                            Vec3 L = traceRadiance(bvh, Ray(pos, dir), env, rng, 4, true, bounceBoost);
 
                             c0 += L;
                             cx += L * dir.x;

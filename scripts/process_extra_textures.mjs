@@ -190,27 +190,82 @@ async function processAlphaCard(outDir, cfg) {
   console.log(`✓ Card ${path.relative(process.cwd(), outDir)}/${cfg.name}.webp`);
 }
 
+async function processWhiteKeyDecal(outDir, cfg) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const srcPath = findLatest(cfg.prefix);
+  const size = cfg.size || 1024;
+  const { data } = await sharp(srcPath)
+    .resize(size, size, { kernel: 'lanczos3' })
+    .removeAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const w = size, h = size;
+  const rgba = new Uint8Array(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    const r = data[i * 3], g = data[i * 3 + 1], b = data[i * 3 + 2];
+    const minC = Math.min(r, g, b);
+    const maxC = Math.max(r, g, b);
+    const sat = maxC - minC;
+    // White pixels (high minC AND low saturation) become transparent; colored spray & dark outlines stay opaque!
+    const distFromWhite = Math.max(255 - minC, sat * 1.4);
+    const alpha = clamp(Math.round(((distFromWhite - 14) / 48) * 255), 0, 255);
+    rgba[i * 4] = r;
+    rgba[i * 4 + 1] = g;
+    rgba[i * 4 + 2] = b;
+    rgba[i * 4 + 3] = alpha;
+  }
+  dilateColors(rgba, w, h, 12);
+  await sharp(rgba, { raw: { width: w, height: h, channels: 4 } })
+    .webp({ quality: 88, alphaQuality: 92, effort: 5 })
+    .toFile(path.join(outDir, `${cfg.name}.webp`));
+  console.log(`✓ White-Key Decal ${path.relative(process.cwd(), outDir)}/${cfg.name}.webp`);
+}
+
+async function processFlatTexture(outDir, cfg) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const srcPath = findLatest(cfg.prefix);
+  const w = cfg.width || 1024;
+  const h = cfg.height || 1024;
+  await sharp(srcPath)
+    .resize(w, h, { kernel: 'lanczos3' })
+    .webp({ quality: cfg.quality || 86, effort: 5 })
+    .toFile(path.join(outDir, `${cfg.name}.webp`));
+  console.log(`✓ Flat ${path.relative(process.cwd(), outDir)}/${cfg.name}.webp`);
+}
+
 async function main() {
   const mallDir = path.resolve('media/textures/mall');
-  await processSurfacePBR(mallDir, { prefix: 'mall_terrazzo_tile', name: 'terrazzo', roughMin: 0.24, roughMax: 0.56, normalStrength: 2.2 });
-  await processSurfacePBR(mallDir, { prefix: 'mall_plaster_wall', name: 'plaster', roughMin: 0.72, roughMax: 0.94, normalStrength: 2.4 });
-  await processSurfacePBR(mallDir, { prefix: 'mall_metal_shutter', name: 'shutter', roughMin: 0.34, roughMax: 0.62, normalStrength: 4.0 });
-  await processSurfacePBR(mallDir, { prefix: 'mall_travertine_concrete', name: 'concrete', roughMin: 0.62, roughMax: 0.90, normalStrength: 3.4 });
+  await processSurfacePBR(mallDir, { prefix: 'mall_cracked_terrazzo', name: 'terrazzo', roughMin: 0.20, roughMax: 0.72, normalStrength: 3.4 });
+  await processSurfacePBR(mallDir, { prefix: 'mall_gritty_plaster', name: 'plaster', roughMin: 0.72, roughMax: 0.96, normalStrength: 4.4 });
+  await processSurfacePBR(mallDir, { prefix: 'mall_metal_shutter', name: 'shutter', roughMin: 0.34, roughMax: 0.68, normalStrength: 4.2 });
+  await processSurfacePBR(mallDir, { prefix: 'mall_travertine_concrete', name: 'concrete', roughMin: 0.62, roughMax: 0.92, normalStrength: 3.6 });
+  await processSurfacePBR(mallDir, { prefix: 'mall_ceiling_tile', name: 'ceiling', roughMin: 0.80, roughMax: 0.98, normalStrength: 3.8 });
   await processAlphaCard(mallDir, { prefix: 'mall_palm_frond', name: 'card_palm', size: 768 });
+  await processAlphaCard(mallDir, { prefix: 'mall_ivy_vines', name: 'card_ivy', size: 768 });
+  await processWhiteKeyDecal(mallDir, { prefix: 'mall_graffiti_sheet', name: 'decal_graffiti', size: 1024 });
+  await processFlatTexture(mallDir, { prefix: 'mall_vintage_signs', name: 'signs', width: 1024, height: 1024, quality: 88 });
 
   const clubDir = path.resolve('media/textures/club');
-  await processSurfacePBR(clubDir, { prefix: 'club_black_marble', name: 'marble', roughMin: 0.12, roughMax: 0.32, normalStrength: 1.6 });
-  await processSurfacePBR(clubDir, { prefix: 'club_tufted_velvet', name: 'velvet', roughMin: 0.72, roughMax: 0.94, normalStrength: 4.2 });
-  await processSurfacePBR(clubDir, { prefix: 'club_fluted_walnut', name: 'walnut', roughMin: 0.42, roughMax: 0.74, normalStrength: 4.5 });
-  await processSurfacePBR(clubDir, { prefix: 'club_deco_carpet', name: 'carpet', roughMin: 0.80, roughMax: 0.96, normalStrength: 2.6 });
+  await processSurfacePBR(clubDir, { prefix: 'club_black_marble', name: 'marble', roughMin: 0.08, roughMax: 0.28, normalStrength: 1.6 });
+  await processSurfacePBR(clubDir, { prefix: 'club_tufted_velvet', name: 'velvet', roughMin: 0.74, roughMax: 0.95, normalStrength: 4.5 });
+  await processSurfacePBR(clubDir, { prefix: 'club_fluted_walnut', name: 'walnut', roughMin: 0.36, roughMax: 0.70, normalStrength: 4.6 });
+  await processSurfacePBR(clubDir, { prefix: 'club_deco_carpet', name: 'carpet', roughMin: 0.80, roughMax: 0.96, normalStrength: 2.8 });
+  await processSurfacePBR(clubDir, { prefix: 'club_deco_mural', name: 'deco_mural', roughMin: 0.22, roughMax: 0.78, normalStrength: 4.2 });
+  await processFlatTexture(clubDir, { prefix: 'club_amber_onyx', name: 'onyx', width: 1024, height: 576, quality: 88 });
+  await processFlatTexture(clubDir, { prefix: 'club_neon_script', name: 'neon_script', width: 1024, height: 576, quality: 88 });
 
   const londonDir = path.resolve('media/textures/london');
-  await processSurfacePBR(londonDir, { prefix: 'london_wet_cobbles', name: 'cobbles', roughMin: 0.22, roughMax: 0.68, normalStrength: 4.2 });
-  await processSurfacePBR(londonDir, { prefix: 'london_soot_brick', name: 'brick', roughMin: 0.74, roughMax: 0.96, normalStrength: 4.4 });
-  await processSurfacePBR(londonDir, { prefix: 'london_brick_rubble', name: 'rubble', roughMin: 0.78, roughMax: 0.96, normalStrength: 4.6 });
+  await processSurfacePBR(londonDir, { prefix: 'london_wet_cobbles', name: 'cobbles', roughMin: 0.16, roughMax: 0.68, normalStrength: 4.5 });
+  await processSurfacePBR(londonDir, { prefix: 'london_soot_brick', name: 'brick', roughMin: 0.74, roughMax: 0.96, normalStrength: 4.6 });
+  await processSurfacePBR(londonDir, { prefix: 'london_brick_rubble', name: 'rubble', roughMin: 0.78, roughMax: 0.96, normalStrength: 4.8 });
   await processSurfacePBR(londonDir, { prefix: 'london_burlap_sandbag', name: 'sandbag', roughMin: 0.84, roughMax: 0.98, normalStrength: 4.8 });
+  await processSurfacePBR(londonDir, { prefix: 'london_limestone_church', name: 'limestone', roughMin: 0.70, roughMax: 0.94, normalStrength: 4.6 });
+  await processSurfacePBR(londonDir, { prefix: 'london_wallpaper_ruin', name: 'wallpaper', roughMin: 0.76, roughMax: 0.96, normalStrength: 4.4 });
+  await processFlatTexture(londonDir, { prefix: 'london_vintage_signs', name: 'signs', width: 1024, height: 1024, quality: 88 });
+  await processFlatTexture(londonDir, { prefix: 'london_blitz_skyline', name: 'skyline', width: 1280, height: 720, quality: 86 });
 
-  console.log('✓ All 13 new environment PBR textures generated!');
+  console.log('✓ All realistic PBR surfaces, decals, signage, onyx & skyline processed!');
 }
 
 main().catch((err) => {

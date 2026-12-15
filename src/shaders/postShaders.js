@@ -1,8 +1,8 @@
 // Full-Screen HDR Post-Processing Shaders (GLSL3):
-// 1. Sky Dome Pass (physical Rayleigh+Mie golden-hour sky + blazing sun disc)
-// 2. Real-Time Ray-Marched Volumetric God Rays Pass (shadow-map sampled sunbeams + creek mist + floating haze!)
+// 1. Sky Dome Pass (physical Rayleigh+Mie sky + blazing sun disc + atmospheric clouds)
+// 2. Real-Time Ray-Marched Volumetric God Rays Pass (shadow-map sampled sunbeams + dusty shafts)
 // 3. Separable HDR Bloom Threshold & Dual-Filter Blur
-// 4. Final AgX Filmic HDR Tonemapping + Auto-Exposure + Subtle Body-Cam Optical Finishing
+// 4. Final AgX Filmic HDR Composite + Real-Time GTAO & Contact Shadows + Cool/Warm Split-Grade + Body-Cam Lens
 
 export const FULLSCREEN_VERT = /* glsl */ `
 out vec2 vUv;
@@ -35,31 +35,30 @@ out vec4 fragColor;
 void main() {
   vec3 dir = normalize(vDir);
   float up = clamp(dir.y, 0.0, 1.0);
-  float horiz = pow(max(1.0 - up, 1e-4), 3.2);
+  float horiz = pow(max(1.0 - up, 1e-4), 3.0);
   vec3 sky = mix(uSkyZenith, uSkyHorizon, horiz);
 
   float sunCos = max(1e-4, dot(dir, uSunDir));
-  float mie = pow(sunCos, 6.0) * 1.25 + pow(sunCos, 42.0) * 2.8;
+  float mie = pow(sunCos, 6.0) * 1.15 + pow(sunCos, 44.0) * 2.9;
   sky += uSkyMie * mie;
 
-  // Soft sunlit cirrus / smoky dawn cloud wisps
-  if (dir.y > 0.04) {
-    vec2 cloudUv = dir.xz / (dir.y + 0.18) * 1.4;
-    float w = sin(cloudUv.x * 2.1 + cos(cloudUv.y * 1.7)) * 0.5 + 0.5;
-    float w2 = sin(cloudUv.x * 4.7 - cloudUv.y * 3.8) * 0.5 + 0.5;
-    float cirrus = smoothstep(0.52, 0.88, w * 0.65 + w2 * 0.35) * smoothstep(0.04, 0.25, dir.y) * 0.28;
-    vec3 cloudCol = mix(uSkyHorizon * 0.72, uSkyHorizon * 1.18, pow(sunCos, 3.0));
+  if (dir.y > 0.03) {
+    vec2 cloudUv = dir.xz / (dir.y + 0.16) * 1.5;
+    float w = sin(cloudUv.x * 2.2 + cos(cloudUv.y * 1.8)) * 0.5 + 0.5;
+    float w2 = sin(cloudUv.x * 5.1 - cloudUv.y * 4.1) * 0.5 + 0.5;
+    float cirrus = smoothstep(0.48, 0.88, w * 0.62 + w2 * 0.38) * smoothstep(0.03, 0.24, dir.y) * 0.34;
+    vec3 cloudCol = mix(uSkyHorizon * 0.58, uSkyHorizon * 1.24, pow(sunCos, 3.0));
     sky = mix(sky, cloudCol, cirrus);
   }
 
-  float sunDisc = smoothstep(0.9984, 0.9995, sunCos);
+  float sunDisc = smoothstep(0.9983, 0.9994, sunCos);
   sky += uSunDiscColor * sunDisc;
 
   fragColor = vec4(sky * uSkyScale, 1.0);
 }
 `;
 
-// Real-Time Ray-Marched Volumetric God Rays (sampling real high-res dappled shadow map!)
+// Real-Time Ray-Marched Volumetric God Rays (sampling high-res shadow map for crisp window/skylight/arch beams!)
 export const VOLUMETRIC_FRAG = /* glsl */ `
 precision highp float;
 
@@ -103,7 +102,6 @@ float noise3(vec3 p) {
   );
 }
 
-// Henyey-Greenstein anisotropic forward scattering phase function (blazing god rays!)
 float hgPhase(float cosTheta, float g) {
   float g2 = g * g;
   return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * cosTheta, 0.001), 1.5));
@@ -116,22 +114,21 @@ void main() {
   }
 
   float rawDepth = texture(tDepth, vUv).r;
-
-  // Reconstruct world-space ray & endpoint
   vec4 ndc = vec4(vUv * 2.0 - 1.0, rawDepth * 2.0 - 1.0, 1.0);
   vec4 viewPos = uInvProj * ndc;
   viewPos /= viewPos.w;
   vec3 worldEnd = (uInvView * viewPos).xyz;
 
   vec3 rayVec = worldEnd - uCamPos;
-  float maxDist = min(length(rayVec), 44.0);
+  float maxDist = min(length(rayVec), 42.0);
   vec3 rayDir = rayVec / max(length(rayVec), 0.0001);
 
   float cosTheta = dot(rayDir, uSunDir);
-  float phase = mix(hgPhase(cosTheta, 0.78) * 1.15, hgPhase(cosTheta, 0.22), 0.16);
+  // Strong anisotropic forward scatter + subtle side-scatter so diagonal skylight/arch shafts pop even at 60-90 deg!
+  float phase = mix(hgPhase(cosTheta, 0.76) * 1.15, hgPhase(cosTheta, 0.18) * 1.45, 0.24);
 
   float jitter = ign(gl_FragCoord.xy + fract(uTime * 7.13) * 17.0);
-  int steps = max(uSteps, 8);
+  int steps = max(uSteps, 10);
   float stepLen = maxDist / float(steps);
 
   float scatter = 0.0;
@@ -147,29 +144,29 @@ void main() {
     float lit = 0.0;
     if (proj.x > 0.002 && proj.x < 0.998 && proj.y > 0.002 && proj.y < 0.998 && proj.z < 0.999) {
       float mapDepth = texture(uShadowMap, proj.xy).r;
-      lit = (proj.z - 0.0005 <= mapDepth) ? 1.0 : 0.0;
+      lit = (proj.z - 0.00045 <= mapDepth) ? 1.0 : 0.0;
     }
 
     if (lit > 0.01) {
-      float heightFog = exp(-max(p.y + 0.2, 0.0) * 0.14);
-      float wisp = 0.55 + 0.65 * noise3(p * 0.22 + vec3(uTime * 0.04, -uTime * 0.015, uTime * 0.03));
-      float density = (0.0045 + 0.0095 * heightFog) * wisp;
+      float heightFog = exp(-max(p.y + 0.1, 0.0) * 0.12);
+      float wisp = 0.45 + 0.80 * noise3(p * 0.26 + vec3(uTime * 0.035, -uTime * 0.018, uTime * 0.025));
+      float density = (0.0055 + 0.0105 * heightFog) * wisp;
       scatter += transmittance * density * stepLen * lit;
-      transmittance *= exp(-density * stepLen * 0.45);
+      transmittance *= exp(-density * stepLen * 0.42);
     }
   }
 
-  scatter = min(scatter, 0.85);
+  scatter = min(scatter, 0.92);
   vec3 shaftCol = uSunColor * uVolColor * scatter * phase * uIntensity;
   fragColor = vec4(shaftCol, 1.0);
 }
 `;
 
-// Separable bilateral-like soft blur for half-res volumetric shafts & HDR bloom
+// Separable soft blur for half-res volumetric shafts & HDR bloom
 export const BLUR_FRAG = /* glsl */ `
 precision highp float;
 uniform sampler2D tInput;
-uniform vec2 uDirection; // (1/w, 0) or (0, 1/h)
+uniform vec2 uDirection;
 uniform float uThreshold;
 
 in vec2 vUv;
@@ -187,15 +184,15 @@ vec3 thresh(vec3 raw) {
   vec3 c = sanitizeHDR(raw);
   if (uThreshold <= 0.0) return c;
   float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  float soft = smoothstep(uThreshold * 0.80, uThreshold * 1.6, l);
-  return min(c, vec3(6.0)) * soft * 0.42;
+  float soft = smoothstep(uThreshold * 0.75, uThreshold * 1.55, l);
+  return min(c, vec3(7.0)) * soft * 0.48;
 }
 
 void main() {
   const float weights[5] = float[](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
   vec3 result = thresh(texture(tInput, vUv).rgb) * weights[0];
   for (int i = 1; i < 5; i++) {
-    vec2 off = uDirection * float(i) * 1.65;
+    vec2 off = uDirection * float(i) * 1.85;
     result += thresh(texture(tInput, vUv + off).rgb) * weights[i];
     result += thresh(texture(tInput, vUv - off).rgb) * weights[i];
   }
@@ -203,16 +200,20 @@ void main() {
 }
 `;
 
-// Final HDR Composite + AgX Punchy Filmic Tonemapping + Subtle Body-Cam Optical Finishing
+// Final HDR Composite + GTAO & Contact Shadows + AgX Filmic Punchy Grade + Body-Cam Optical Finishing
+// Strictly 4 fragment samplers (tScene, tVolumetric, tBloom, tSSAO)!
 export const COMPOSITE_FRAG = /* glsl */ `
 precision highp float;
 
 uniform sampler2D tScene;
 uniform sampler2D tVolumetric;
 uniform sampler2D tBloom;
+uniform sampler2D tSSAO;
 uniform float uExposure;
 uniform float uTime;
-uniform float uBodyCamLens; // 0..1 subtle organic optical lens character (vignette, grain, whisper CA)
+uniform float uBodyCamLens;
+uniform float uSSAOStrength;
+uniform float uContrastBoost;
 
 in vec2 vUv;
 out vec4 fragColor;
@@ -237,7 +238,7 @@ vec3 agxDefaultContrastApprox(vec3 x) {
          - 0.00232;
 }
 
-vec3 agxTonemap(vec3 val) {
+vec3 agxTonemap(vec3 val, float contrastBoost) {
   const mat3 agx_mat = mat3(
     0.842479062253094, 0.0423282422610123, 0.0423756549057051,
     0.0784335999999992, 0.878468636469772, 0.0784336,
@@ -258,11 +259,17 @@ vec3 agxTonemap(vec3 val) {
   val = agxDefaultContrastApprox(val);
   val = agx_mat_inv * val;
 
-  // Cinematic AgX "Punchy" grade: deeper velvety shadows + rich living emerald & golden saturation!
   val = clamp(val, 0.0, 1.0);
-  val = pow(val, vec3(1.18));
+  // Filmic punchy contrast: deep velvety chiaroscuro shadows + blazing warm sunlit highlights!
+  val = pow(val, vec3(1.16 + contrastBoost * 0.14));
   float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
-  val = mix(vec3(luma), val, 1.24);
+  val = mix(vec3(luma), val, 1.22);
+
+  // Subtle photographic shadow cool-slate / highlight warm-amber split-tone (Afterlight cinema look!)
+  float shMask = pow(clamp(1.0 - luma * 2.2, 0.0, 1.0), 1.6);
+  float hiMask = pow(clamp((luma - 0.35) * 1.5, 0.0, 1.0), 1.4);
+  val *= mix(vec3(1.0), vec3(0.92, 0.97, 1.06), shMask * 0.42 * contrastBoost);
+  val *= mix(vec3(1.0), vec3(1.04, 1.01, 0.95), hiMask * 0.30 * contrastBoost);
   return clamp(val, 0.0, 1.0);
 }
 
@@ -276,23 +283,40 @@ void main() {
   vec2 centered = vUv - 0.5;
   float r2 = dot(centered, centered);
 
-  vec2 caOff = centered * r2 * 0.0014 * uBodyCamLens;
+  vec2 caOff = centered * r2 * 0.0016 * uBodyCamLens;
   vec3 hdr;
   hdr.r = texture(tScene, vUv + caOff).r;
   hdr.g = texture(tScene, vUv).g;
   hdr.b = texture(tScene, vUv - caOff).b;
   hdr = sanitizeHDR(hdr);
 
+  // Apply real-time depth-reconstructed GTAO + Screen-Space Sun Contact Shadows!
+  // Luminance-aware: deepens shadowed crevices & contact points dramatically without dimming glowing neon/sky!
+  vec3 ssaoSample = texture(tSSAO, vUv).rgb;
+  float gtao = clamp(ssaoSample.r, 0.15, 1.0);
+  float contactSh = clamp(ssaoSample.g, 0.30, 1.0);
+  float linZ = ssaoSample.b;
+  if (linZ < 75.0 && uSSAOStrength > 0.01) {
+    float hdrLum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+    // Protect blazing HDR emissives / specular hotspots from AO darkening
+    float emProtect = smoothstep(1.2, 4.2, hdrLum);
+    float occFactor = mix(1.0, gtao, uSSAOStrength * (1.0 - emProtect * 0.82));
+    float csFactor = mix(1.0, contactSh, uSSAOStrength * 0.78 * (1.0 - emProtect * 0.65));
+    // Colored multi-bounce AO prevents muddy grey-black occlusion by saturating deep shadows slightly!
+    vec3 colAO = mix(hdr * 0.55 + vec3(0.002), vec3(1.0), occFactor);
+    hdr *= mix(vec3(occFactor), colAO, 0.35) * csFactor;
+  }
+
   vec3 vol = sanitizeHDR(texture(tVolumetric, vUv).rgb);
   vec3 bloom = sanitizeHDR(texture(tBloom, vUv).rgb);
-  hdr += vol + bloom * 0.22;
+  hdr += vol + bloom * 0.28;
 
-  vec3 ldr = agxTonemap(hdr * uExposure);
+  vec3 ldr = agxTonemap(hdr * uExposure, uContrastBoost);
 
-  float vig = 1.0 - smoothstep(0.18, 0.80, r2) * (0.26 + 0.14 * uBodyCamLens);
+  float vig = 1.0 - smoothstep(0.16, 0.78, r2) * (0.28 + 0.18 * uBodyCamLens);
   ldr *= vig;
 
-  float grain = (filmHash(gl_FragCoord.xy + fract(uTime * 11.7) * 512.0) - 0.5) * 0.020 * uBodyCamLens;
+  float grain = (filmHash(gl_FragCoord.xy + fract(uTime * 11.7) * 512.0) - 0.5) * 0.024 * uBodyCamLens;
   ldr = clamp(ldr + grain, 0.0, 1.0);
 
   vec3 srgb = pow(ldr, vec3(1.0 / 2.2));
