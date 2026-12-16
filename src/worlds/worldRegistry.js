@@ -1,4 +1,5 @@
 // Multi-World Real-Time C++ Global Illumination Anthology Registry
+import { PISCINE_VISTAS } from './piscineLayout.js';
 import { VISTAS as SYLVA_VISTAS } from '../world/terrainMath.js';
 import { MALL_VISTAS } from './mallLayout.js';
 import { CLUB_VISTAS } from './clubLayout.js';
@@ -8,6 +9,25 @@ import { createForestScene } from '../engine/forestScene.js';
 import { createArchScene } from '../engine/archScene.js';
 
 export const WORLDS = [
+  {
+    id: 'piscine',
+    shortName: 'Piscine',
+    tag: '1930s Bathhouse',
+    title: 'Piscine des Ormes',
+    kicker: 'Afterlight · 1930s Municipal Pool · C++ 1024² UV2 GI',
+    subtitle:
+      'Explore an abandoned 1930s French bathhouse bathed in late-afternoon sun. Piercing beams stream through arched industrial windows and collapsed roof trusses across obsidian rainwater, louvered gallery cabins, a Dolphin mural, and a hidden squatter room.',
+    accent: '#f4be6a',
+    accentGlow: 'rgba(244, 190, 106, 0.34)',
+    bakedPath: './media/baked/piscine',
+    techNote:
+      '4-bounce C++ SAH-BVH path-traced 1024² UV2 HDR lightmap + ray-traced crevice AO + 3D L1 SH probes · contact-hardening PCF + screen-space contact shadows · obsidian planar rainwater mirror · volumetric god-rays.',
+    vistas: PISCINE_VISTAS,
+    async load(renderer, onProgress) {
+      const bakedGI = await loadBakedGI(onProgress, this.bakedPath);
+      return createArchScene('piscine', renderer, bakedGI, onProgress);
+    },
+  },
   {
     id: 'sylva',
     shortName: 'Sylva',

@@ -63,6 +63,16 @@ in vec3 vColor;
 
 out vec4 fragColor;
 
+// NaN/Inf-safe HDR output (zero magenta firefly pixels)
+vec3 safeHDR(vec3 c, float hi) {
+  return vec3(
+    (isnan(c.x) || isinf(c.x)) ? 0.0 : clamp(c.x, 0.0, hi),
+    (isnan(c.y) || isinf(c.y)) ? 0.0 : clamp(c.y, 0.0, hi),
+    (isnan(c.z) || isinf(c.z)) ? 0.0 : clamp(c.z, 0.0, hi)
+  );
+}
+float safeA(float a) { return (isnan(a) || isinf(a)) ? 0.0 : clamp(a, 0.0, 1.0); }
+
 void main() {
   if (uClipWater > 0.5 && vWorldPos.y < WATER_Y - 0.05) discard;
 
@@ -141,6 +151,6 @@ void main() {
 
   vec3 color = direct + indirectDiff + indirectSpec + lantern;
   color = applyForestAtmosphere(color, vWorldPos);
-  fragColor = vec4(clamp(color, vec3(0.0), vec3(24.0)), 1.0);
+  fragColor = vec4(safeHDR(color, 24.0), 1.0);
 }
 `;

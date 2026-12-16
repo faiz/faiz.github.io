@@ -177,6 +177,24 @@ export class ForestAcoustics {
       this.cascGain.gain.setTargetAtTime(0.025, now, 0.2);
       this.humOsc.frequency.setTargetAtTime(52, now, 0.1);
       this.humGain.gain.setTargetAtTime(0.020, now, 0.2);
+    } else if (this.worldId === 'piscine') {
+      // Vaulted abandoned 1930s French bathhouse: hollow breeze through arched windows, echoing drips & distant birds outside
+      const gust = 0.5 + 0.5 * Math.sin(time * 0.22) * Math.cos(time * 0.11);
+      this.windFilter.frequency.setTargetAtTime(195 + gust * 140, now, 0.3);
+      this.windFilter.Q.setTargetAtTime(1.5, now, 0.3);
+      this.windGain.gain.setTargetAtTime(0.13 + gust * 0.08, now, 0.25);
+      this.creekGain.gain.setTargetAtTime(0.0, now, 0.2);
+      this.cascGain.gain.setTargetAtTime(0.025, now, 0.2);
+      this.humGain.gain.setTargetAtTime(0.0, now, 0.2);
+
+      if (now >= this.nextEventTime) {
+        if (Math.random() < 0.72) {
+          this._playEchoDrip(playerPos, rightX, rightZ);
+        } else {
+          this._playWoodlandBird();
+        }
+        this.nextEventTime = now + 1.9 + Math.random() * 3.6;
+      }
     } else if (this.worldId === 'london') {
       // Quiet morning breeze through shattered Victorian brick arches + warm ember hiss near (8.4, -6.0) + rare distant bell!
       const gust = 0.5 + 0.5 * Math.sin(time * 0.21) * Math.cos(time * 0.09);

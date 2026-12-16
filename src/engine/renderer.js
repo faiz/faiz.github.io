@@ -4,8 +4,9 @@
 // 3. Main HDR Scene pass (HalfFloat RGBA16F + DepthTexture)
 // 4. Half-Res Real-Time GTAO + Screen-Space Sun Contact Shadows + Depth-Aware Bilateral Blur!
 // 5. Half-Res Ray-Marched Volumetric God Rays pass + separable blur
-// 6. Separable HDR Bloom threshold & blur
+// 6. 4-level mip-pyramid HDR bloom (13-tap Karis prefilter downsample + tent upsample)
 // 7. Final AgX Filmic Tonemapping + GTAO Composite + Eye Adaptation + Subtle Body-Cam Optical Pass
+//    (multi-scale bloom halo, 4-tap luminance micro-sharpen, teal-indigo toe / amber highlight grade)
 
 import * as THREE from 'three';
 import { WATER_Y, SUN_DIR, getCanopyOpenness } from '../world/terrainMath.js';
@@ -13,6 +14,8 @@ import {
   FULLSCREEN_VERT,
   VOLUMETRIC_FRAG,
   BLUR_FRAG,
+  BLOOM_DOWN_FRAG,
+  BLOOM_UP_FRAG,
   COMPOSITE_FRAG,
 } from '../shaders/postShaders.js';
 import { SSAO_FRAG, SSAO_BLUR_FRAG } from '../shaders/ssaoShader.js';
@@ -36,11 +39,11 @@ export function detectMobileDevice() {
 }
 
 const QUALITY_PRESETS = {
-  compat: { dpr: 1.0, shadowSize: 1536, reflW: 448, reflH: 252, volScale: 0.40, volSteps: 18, ssaoScale: 0.5, reflEveryN: 2, bloomScale: 0.25 },
-  mobile: { dpr: 1.5, shadowSize: 2048, reflW: 512, reflH: 288, volScale: 0.45, volSteps: 20, ssaoScale: 0.5, reflEveryN: 1, bloomScale: 0.35 },
-  medium: { dpr: 1.25, shadowSize: 2048, reflW: 640, reflH: 360, volScale: 0.50, volSteps: 22, ssaoScale: 0.5, reflEveryN: 1, bloomScale: 0.35 },
-  high:   { dpr: 1.5, shadowSize: 3072, reflW: 854, reflH: 480, volScale: 0.50, volSteps: 30, ssaoScale: 0.5, reflEveryN: 1, bloomScale: 0.50 },
-  ultra:  { dpr: 2.0, shadowSize: 4096, reflW: 1024, reflH: 576, volScale: 0.65, volSteps: 38, ssaoScale: 0.65, reflEveryN: 1, bloomScale: 0.50 },
+  compat: { dpr: 1.0, shadowSize: 2048, reflW: 854, reflH: 480, volScale: 0.50, volSteps: 40, ssaoScale: 0.5, reflEveryN: 2, bloomScale: 0.35 },
+  mobile: { dpr: 1.5, shadowSize: 2048, reflW: 640, reflH: 360, volScale: 0.45, volSteps: 20, ssaoScale: 0.5, reflEveryN: 1, bloomScale: 0.35 },
+  medium: { dpr: 1.25, shadowSize: 2048, reflW: 768, reflH: 432, volScale: 0.50, volSteps: 22, ssaoScale: 0.5, reflEveryN: 1, bloomScale: 0.35 },
+  high:   { dpr: 1.5, shadowSize: 3072, reflW: 1024, reflH: 576, volScale: 0.50, volSteps: 42, ssaoScale: 0.5, reflEveryN: 1, bloomScale: 0.50 },
+  ultra:  { dpr: 2.0, shadowSize: 4096, reflW: 1280, reflH: 720, volScale: 0.65, volSteps: 44, ssaoScale: 0.65, reflEveryN: 1, bloomScale: 0.50 },
 };
 
 export class ForestRenderer {
@@ -89,6 +92,7 @@ export class ForestRenderer {
     this._normalMat3 = new THREE.Matrix3();
 
     this.reflCam = new THREE.PerspectiveCamera();
+    this.reflVP = new THREE.Matrix4();
 
     this.postCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
     const fsGeo = new THREE.PlaneGeometry(2, 2);
@@ -157,6 +161,34 @@ export class ForestRenderer {
       fragmentShader: BLUR_FRAG,
     });
 
+    this.bloomDownMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: {
+        tInput: { value: null },
+        uTexel: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
+        uThreshold: { value: 0.0 },
+      },
+      vertexShader: FULLSCREEN_VERT,
+      fragmentShader: BLOOM_DOWN_FRAG,
+    });
+
+    this.bloomUpMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: {
+        tInput: { value: null },
+        tBase: { value: null },
+        uTexel: { value: new THREE.Vector2(1 / 160, 1 / 90) },
+        uRadius: { value: 1.0 },
+        uUpWeight: { value: 1.0 },
+      },
+      vertexShader: FULLSCREEN_VERT,
+      fragmentShader: BLOOM_UP_FRAG,
+    });
+
     this.compMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       depthTest: false,
@@ -209,8 +241,10 @@ export class ForestRenderer {
     this.ssaoRT2?.dispose();
     this.volRT?.dispose();
     this.volBlurRT?.dispose();
-    this.bloomRT1?.dispose();
-    this.bloomRT2?.dispose();
+    for (const rt of this.bloomDown || []) rt.dispose();
+    for (const rt of this.bloomUp || []) rt.dispose();
+    this.bloomDown = [];
+    this.bloomUp = [];
   }
 
   _initTargets() {
@@ -272,10 +306,16 @@ export class ForestRenderer {
     this.volRT = new THREE.WebGLRenderTarget(vw, vh, rtOpts);
     this.volBlurRT = new THREE.WebGLRenderTarget(vw, vh, rtOpts);
 
-    const bw = Math.max(64, Math.floor(rw * p.bloomScale));
-    const bh = Math.max(36, Math.floor(rh * p.bloomScale));
-    this.bloomRT1 = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
-    this.bloomRT2 = new THREE.WebGLRenderTarget(bw, bh, rtOpts);
+    // 4-level bloom pyramid: L0 1/2, L1 1/4, L2 1/8, L3 1/16 res (+ upsample accumulators for L0..L2)
+    this.bloomDown = [];
+    this.bloomUp = [];
+    for (let i = 0; i < 4; i++) {
+      const div = 2 << i;
+      const bw = Math.max(8, Math.floor(rw / div));
+      const bh = Math.max(8, Math.floor(rh / div));
+      this.bloomDown.push(new THREE.WebGLRenderTarget(bw, bh, rtOpts));
+      if (i < 3) this.bloomUp.push(new THREE.WebGLRenderTarget(bw, bh, rtOpts));
+    }
   }
 
   resize(width, height) {
@@ -296,7 +336,10 @@ export class ForestRenderer {
     }
     if (cfg.volumetricColor) this.volMat.uniforms.uVolColor.value.set(cfg.volumetricColor[0], cfg.volumetricColor[1], cfg.volumetricColor[2]);
     this.volumetricIntensity = cfg.volumetricIntensity ?? 0.45;
-    this.shadowExtent = cfg.shadowExtent ?? 26.0;
+    // Tighter default sun-shadow frustum for architectural interiors (16-20 m halls) so 3-4 cm
+    // mullions, louver slats & rail bars resolve to >= 2 shadow texels; Sylva keeps its wide 26 m canopy.
+    this.shadowExtent = cfg.shadowExtent ?? (world.id === 'sylva' ? 26.0 : 18.0);
+    if (cfg.indoor && cfg.shadowExtent === undefined) this.shadowExtent = 17.0;
     this.shadowFocusDist = cfg.shadowFocusDist ?? 11.0;
     this.useCanopyAdaptation = !!cfg.useCanopyAdaptation;
     this.ssaoStrength = cfg.ssaoStrength ?? (world.id === 'sylva' ? 0.55 : 0.92);
@@ -397,6 +440,9 @@ export class ForestRenderer {
     this.reflCam.up.set(0, -1, 0);
     this.reflCam.lookAt(mirroredTarget);
     this.reflCam.updateMatrixWorld(true);
+    // Exact projective-texture matrix for puddle/mirror lookups (world -> reflection clip space)
+    this.reflVP.multiplyMatrices(this.reflCam.projectionMatrix, this.reflCam.matrixWorldInverse);
+    if (world.shared.uReflVP) world.shared.uReflVP.value.copy(this.reflVP);
 
     world.shared.uClipWater.value = 1.0;
     world.shared.uCamPos.value.copy(this.reflCam.position);
@@ -480,29 +526,53 @@ export class ForestRenderer {
     gl.render(this.postScene, this.postCam);
 
     this.postMesh.material = this.blurMat;
+    // v9: very tight 0.25x separable blur (only de-jitters): individual window shafts never smear
+    // together across the dark pier shadow gaps (Sylva keeps its softer canopy shafts).
+    const volSpread = world.id === 'sylva' ? 1.0 : 0.25;
     this.blurMat.uniforms.uThreshold.value = 0.0;
     this.blurMat.uniforms.tInput.value = this.volRT.texture;
-    this.blurMat.uniforms.uDirection.value.set(1.0 / this.volRT.width, 0);
+    this.blurMat.uniforms.uDirection.value.set(volSpread / this.volRT.width, 0);
     gl.setRenderTarget(this.volBlurRT);
     gl.render(this.postScene, this.postCam);
 
     this.blurMat.uniforms.tInput.value = this.volBlurRT.texture;
-    this.blurMat.uniforms.uDirection.value.set(0, 1.0 / this.volRT.height);
+    this.blurMat.uniforms.uDirection.value.set(0, volSpread / this.volRT.height);
     gl.setRenderTarget(this.volRT);
     gl.render(this.postScene, this.postCam);
 
-    // 6. Separable HDR Bloom (for sunlit skylight breaches, neon coves, onyx bar & embers!)
-    this.blurMat.uniforms.uThreshold.value = world.id === 'club' ? 1.15 : 1.55;
-    this.blurMat.uniforms.tInput.value = this.hdrRT.texture;
-    this.blurMat.uniforms.uDirection.value.set(1.0 / this.bloomRT1.width, 0);
-    gl.setRenderTarget(this.bloomRT1);
-    gl.render(this.postScene, this.postCam);
-
-    this.blurMat.uniforms.uThreshold.value = 0.0;
-    this.blurMat.uniforms.tInput.value = this.bloomRT1.texture;
-    this.blurMat.uniforms.uDirection.value.set(0, 1.0 / this.bloomRT2.height);
-    gl.setRenderTarget(this.bloomRT2);
-    gl.render(this.postScene, this.postCam);
+    // 6. Mip-pyramid HDR bloom: smooth quadratic-knee threshold so ONLY the hottest sun-blasted window /
+    //    skylight / neon pixels bloom, with a physically smooth exponential falloff (no halo rings).
+    const bloomThreshold =
+      world.id === 'club' ? 1.15 : world.id === 'sylva' ? 1.55 : world.id === 'piscine' ? 2.60 : 1.30;
+    this.postMesh.material = this.bloomDownMat;
+    let src = this.hdrRT.texture;
+    let srcW = this.hdrRT.width;
+    let srcH = this.hdrRT.height;
+    for (let i = 0; i < this.bloomDown.length; i++) {
+      const dst = this.bloomDown[i];
+      this.bloomDownMat.uniforms.tInput.value = src;
+      this.bloomDownMat.uniforms.uTexel.value.set(1.0 / srcW, 1.0 / srcH);
+      this.bloomDownMat.uniforms.uThreshold.value = i === 0 ? bloomThreshold : 0.0;
+      gl.setRenderTarget(dst);
+      gl.render(this.postScene, this.postCam);
+      src = dst.texture;
+      srcW = dst.width;
+      srcH = dst.height;
+    }
+    this.postMesh.material = this.bloomUpMat;
+    let coarse = this.bloomDown[this.bloomDown.length - 1];
+    for (let i = this.bloomUp.length - 1; i >= 0; i--) {
+      const dst = this.bloomUp[i];
+      this.bloomUpMat.uniforms.tInput.value = coarse.texture;
+      this.bloomUpMat.uniforms.tBase.value = this.bloomDown[i].texture;
+      this.bloomUpMat.uniforms.uTexel.value.set(1.0 / coarse.width, 1.0 / coarse.height);
+      this.bloomUpMat.uniforms.uRadius.value = 1.0;
+      this.bloomUpMat.uniforms.uUpWeight.value = 0.5;
+      gl.setRenderTarget(dst);
+      gl.render(this.postScene, this.postCam);
+      coarse = dst;
+    }
+    const bloomTex = this.bloomUp[0].texture;
 
     // 7. Smooth Eye Adaptation
     const openness = this.useCanopyAdaptation ? getCanopyOpenness(camera.position.x, camera.position.z) : 0.45;
@@ -515,7 +585,7 @@ export class ForestRenderer {
     // 8. Final AgX Filmic HDR + GTAO + Contact Shadow Composite -> Screen!
     this.compMat.uniforms.tScene.value = this.hdrRT.texture;
     this.compMat.uniforms.tVolumetric.value = this.volRT.texture;
-    this.compMat.uniforms.tBloom.value = this.bloomRT2.texture;
+    this.compMat.uniforms.tBloom.value = bloomTex;
     this.compMat.uniforms.tSSAO.value = this.ssaoRT1.texture;
     this.compMat.uniforms.uExposure.value = this.currentExposure;
     this.compMat.uniforms.uTime.value = time;

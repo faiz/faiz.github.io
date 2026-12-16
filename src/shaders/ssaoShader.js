@@ -1,6 +1,6 @@
 // Real-Time Screen-Space Ground-Truth Ambient Occlusion (GTAO) + Contact Shadows (GLSL3)
 // Reconstructs view-space positions & edge-clean face normals directly from hdrRT.depthTexture:
-// - 4-direction x 4-step horizon ambient occlusion (grounds every brick, plinth, bench, curb, bottle!)
+// - 4-direction multi-radius horizon AO: 0.25 m micro-crevice + 0.95 m room-corner (grounds every can, box, slat!)
 // - 8-step screen-space sun contact shadow raymarch (razor-sharp shadows on window mullions & clutter!)
 // - Separable depth-aware bilateral blur (silky smooth crevices with zero silhouette halos!)
 // Strictly 1 fragment sampler per pass -> 100% mobile & iOS Safari WebGL2 compliant.
@@ -63,75 +63,77 @@ void main() {
   vec3 N = reconstructNormal(vUv, P);
   vec3 V = normalize(-P);
 
-  // World-space AO radius scaled smoothly to screen space (grounds crevices from 0.05m .. 1.05m!)
-  float worldRadius = mix(0.62, 1.15, clamp(linZ / 16.0, 0.0, 1.0));
+  // Multi-radius GTAO: tight 0.25 m micro-crevice horizon (cans, boxes, bricks, slats, rail feet)
+  // + medium 0.95 m room-corner / pillar-base horizon, both scaled smoothly into screen space.
   float projScale = uProj[1][1] * 0.5;
-  float screenRadius = clamp((worldRadius * projScale) / linZ, 0.008, 0.085);
   float aspect = uTexelSize.x / max(uTexelSize.y, 1e-6);
+  float microRadius = 0.16; // v9: tighter micro horizon -> bricks, bags, boxes & bottles lock into the floor
+  float medRadius = mix(0.95, 1.12, clamp(linZ / 16.0, 0.0, 1.0));
+  float microScreen = clamp((microRadius * projScale) / linZ, 0.0035, 0.045);
+  float medScreen = clamp((medRadius * projScale) / linZ, 0.008, 0.085);
 
   float noise = ign(gl_FragCoord.xy);
   float baseAngle = noise * PI * 0.5;
   float stepJitter = fract(noise * 7.31);
 
-  float occ = 0.0;
+  float occMicro = 0.0;
+  float occMed = 0.0;
   const int DIRS = 4;
-  const int STEPS = 4;
+  const int MICRO_STEPS = 2;
+  const int MED_STEPS = 4;
 
   for (int d = 0; d < DIRS; d++) {
     float ang = baseAngle + (float(d) / float(DIRS)) * PI;
     vec2 dir = vec2(cos(ang) * aspect, sin(ang));
 
-    float maxHPos = 0.0;
-    float maxHNeg = 0.0;
+    float hMicroP = 0.0, hMicroN = 0.0;
+    float hMedP = 0.0, hMedN = 0.0;
 
-    for (int s = 0; s < STEPS; s++) {
-      float frac = (float(s) + 0.35 + 0.55 * stepJitter) / float(STEPS);
-      vec2 off = dir * (screenRadius * frac * frac);
+    for (int s = 0; s < MICRO_STEPS + MED_STEPS; s++) {
+      bool isMicro = s < MICRO_STEPS;
+      float fi = isMicro ? float(s) : float(s - MICRO_STEPS);
+      float cnt = isMicro ? float(MICRO_STEPS) : float(MED_STEPS);
+      float frac = (fi + 0.35 + 0.55 * stepJitter) / cnt;
+      float rad = isMicro ? microScreen : medScreen;
+      float wR = isMicro ? microRadius : medRadius;
+      vec2 off = dir * (rad * frac * frac);
 
-      // Positive slice direction
-      vec2 uvP = vUv + off;
-      if (uvP.x > 0.002 && uvP.x < 0.998 && uvP.y > 0.002 && uvP.y < 0.998) {
-        float dP = texture(tDepth, uvP).r;
-        if (dP < 0.9994) {
-          vec3 diff = viewPosFromDepth(uvP, dP) - P;
-          float dist2 = dot(diff, diff);
-          float dist = sqrt(max(dist2, 1e-6));
-          float falloff = clamp(1.0 - dist / (worldRadius * 1.35), 0.0, 1.0);
-          float h = max(dot(N, diff / dist) - 0.14, 0.0) * falloff * falloff;
-          maxHPos = max(maxHPos, h);
-        }
-      }
-
-      // Negative slice direction
-      vec2 uvN = vUv - off;
-      if (uvN.x > 0.002 && uvN.x < 0.998 && uvN.y > 0.002 && uvN.y < 0.998) {
-        float dN = texture(tDepth, uvN).r;
-        if (dN < 0.9994) {
-          vec3 diff = viewPosFromDepth(uvN, dN) - P;
-          float dist2 = dot(diff, diff);
-          float dist = sqrt(max(dist2, 1e-6));
-          float falloff = clamp(1.0 - dist / (worldRadius * 1.35), 0.0, 1.0);
-          float h = max(dot(N, diff / dist) - 0.14, 0.0) * falloff * falloff;
-          maxHNeg = max(maxHNeg, h);
+      for (int sgn = 0; sgn < 2; sgn++) {
+        vec2 uvS = sgn == 0 ? vUv + off : vUv - off;
+        if (uvS.x <= 0.002 || uvS.x >= 0.998 || uvS.y <= 0.002 || uvS.y >= 0.998) continue;
+        float dS = texture(tDepth, uvS).r;
+        if (dS >= 0.9994) continue;
+        vec3 diff = viewPosFromDepth(uvS, dS) - P;
+        float dist = sqrt(max(dot(diff, diff), 1e-6));
+        float falloff = clamp(1.0 - dist / (wR * 1.35), 0.0, 1.0);
+        float h = max(dot(N, diff / dist) - (isMicro ? 0.10 : 0.14), 0.0) * falloff * falloff;
+        if (isMicro) {
+          if (sgn == 0) hMicroP = max(hMicroP, h); else hMicroN = max(hMicroN, h);
+        } else {
+          if (sgn == 0) hMedP = max(hMedP, h); else hMedN = max(hMedN, h);
         }
       }
     }
-    occ += 0.5 * (maxHPos + maxHNeg);
+    occMicro += 0.5 * (hMicroP + hMicroN);
+    occMed += 0.5 * (hMedP + hMedN);
   }
 
-  occ /= float(DIRS);
-  float ao = clamp(1.0 - occ * 1.75, 0.18, 1.0);
-  ao = pow(ao, 1.18);
+  occMicro /= float(DIRS);
+  occMed /= float(DIRS);
+  float aoMed = clamp(1.0 - occMed * 1.70, 0.18, 1.0);
+  float aoMicro = clamp(1.0 - occMicro * 2.25, 0.16, 1.0);
+  float ao = clamp(pow(aoMed, 1.18) * aoMicro, 0.08, 1.0);
 
-  // Short-Range Screen-Space Sun Contact Shadows (0.04m .. 0.85m along sun ray!)
+  // Sharp 8-step Screen-Space Sun Contact Shadows (0.03 m .. 0.85 m along the sun ray)
   float contactShadow = 1.0;
   if (uHasSun > 0.5 && linZ < 24.0 && dot(N, uSunDirView) > 0.04) {
-    float marchDist = mix(0.45, 0.90, clamp(linZ / 18.0, 0.0, 1.0));
-    float thickness = mix(0.06, 0.24, clamp(linZ / 20.0, 0.0, 1.0));
+    float marchDist = mix(0.30, 0.72, clamp(linZ / 18.0, 0.0, 1.0));
+    float thickness = mix(0.05, 0.22, clamp(linZ / 20.0, 0.0, 1.0));
     float hitShadow = 0.0;
-    const int CS_STEPS = 7;
+    const int CS_STEPS = 8;
     for (int i = 1; i <= CS_STEPS; i++) {
-      float t = ((float(i) - 0.3 + 0.5 * stepJitter) / float(CS_STEPS)) * marchDist;
+      float fi = (float(i) - 0.35 + 0.5 * stepJitter) / float(CS_STEPS);
+      float t = fi * fi * marchDist + 0.008; // quadratic: dense near the contact point
       vec3 sampleP = P + uSunDirView * t;
       vec4 clip = uProj * vec4(sampleP, 1.0);
       vec2 suv = (clip.xy / max(clip.w, 1e-5)) * 0.5 + 0.5;
@@ -140,12 +142,12 @@ void main() {
       if (sd >= 0.9994) continue;
       vec3 sceneP = viewPosFromDepth(suv, sd);
       float dz = sceneP.z - sampleP.z; // Positive means scene surface is closer to camera than ray -> occluded!
-      if (dz > 0.018 && dz < thickness) {
-        float fade = 1.0 - float(i) / float(CS_STEPS + 1);
+      if (dz > 0.012 && dz < thickness) {
+        float fade = 1.0 - float(i) / float(CS_STEPS + 2);
         hitShadow = max(hitShadow, fade);
       }
     }
-    contactShadow = mix(1.0, 0.42, hitShadow * smoothstep(24.0, 14.0, linZ));
+    contactShadow = mix(1.0, 0.14, hitShadow * smoothstep(24.0, 14.0, linZ));
   }
 
   fragColor = vec4(ao, contactShadow, linZ, 1.0);
@@ -169,12 +171,13 @@ void main() {
     return;
   }
 
-  const float wSpat[4] = float[](0.30, 0.24, 0.14, 0.07);
+  const float wSpat[5] = float[](0.26, 0.22, 0.15, 0.09, 0.045);
   vec2 sum = center.rg * wSpat[0];
   float wSum = wSpat[0];
-  float depthSigma = max(0.06, cZ * 0.045);
+  float depthSigma = max(0.10, cZ * 0.06);
 
-  for (int i = 1; i <= 3; i++) {
+  // Wider 9-tap bilateral wipes out IGN salt-and-pepper noise while keeping silhouettes halo-free
+  for (int i = 1; i <= 4; i++) {
     vec2 off = uDirection * float(i) * 1.35;
     vec4 s1 = texture(tInput, vUv + off);
     vec4 s2 = texture(tInput, vUv - off);

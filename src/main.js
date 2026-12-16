@@ -141,7 +141,7 @@ async function boot() {
 
   const acoustics = new ForestAcoustics();
   let activeWorld = null;
-  let activeMeta = getWorldMeta(params.get('world') || 'sylva');
+  let activeMeta = getWorldMeta(params.get('world') || 'piscine');
   let switchingWorld = false;
 
   let flashlightOn = false;
@@ -504,6 +504,7 @@ async function boot() {
       const gl = engine.renderer.getContext();
       return {
         worldId: activeMeta.id,
+        loaded: !!activeWorld && !switchingWorld,
         worlds: WORLDS.map((w) => w.id),
         quality: engine.qualityName,
         isSoftware: engine.isSoftware,

@@ -74,6 +74,16 @@ float sampleShadowSimple(vec3 wp, vec3 N) {
   return (proj.z - 0.0005 <= texture(uShadowMap, proj.xy).r) ? 1.0 : 0.0;
 }
 
+// NaN/Inf-safe HDR output (zero magenta firefly pixels)
+vec3 safeHDR(vec3 c, float hi) {
+  return vec3(
+    (isnan(c.x) || isinf(c.x)) ? 0.0 : clamp(c.x, 0.0, hi),
+    (isnan(c.y) || isinf(c.y)) ? 0.0 : clamp(c.y, 0.0, hi),
+    (isnan(c.z) || isinf(c.z)) ? 0.0 : clamp(c.z, 0.0, hi)
+  );
+}
+float safeA(float a) { return (isnan(a) || isinf(a)) ? 0.0 : clamp(a, 0.0, 1.0); }
+
 void main() {
   if (uClipWater > 0.5 && vWorldPos.y < uWaterY - 0.04) discard;
   vec4 tex = texture(uMap, vUv);
@@ -107,7 +117,7 @@ void main() {
   vec3 fogCol = mix(uFogCool, uFogWarm, pow(sunAlign, 3.0) * 0.55);
   col = mix(col, fogCol, fogAmt);
 
-  fragColor = vec4(clamp(col, vec3(0.0), vec3(18.0)), alpha);
+  fragColor = vec4(safeHDR(col, 18.0), safeA(alpha));
 }
 `;
 
@@ -133,6 +143,16 @@ in vec3 vColor;
 
 out vec4 fragColor;
 
+// NaN/Inf-safe HDR output (zero magenta firefly pixels)
+vec3 safeHDR(vec3 c, float hi) {
+  return vec3(
+    (isnan(c.x) || isinf(c.x)) ? 0.0 : clamp(c.x, 0.0, hi),
+    (isnan(c.y) || isinf(c.y)) ? 0.0 : clamp(c.y, 0.0, hi),
+    (isnan(c.z) || isinf(c.z)) ? 0.0 : clamp(c.z, 0.0, hi)
+  );
+}
+float safeA(float a) { return (isnan(a) || isinf(a)) ? 0.0 : clamp(a, 0.0, 1.0); }
+
 void main() {
   if (uClipWater > 0.5 && vWorldPos.y < uWaterY - 0.04) discard;
   vec3 tex = texture(uMap, vUv).rgb;
@@ -146,7 +166,7 @@ void main() {
   float dist = length(vWorldPos - uCamPos);
   float fogAmt = clamp(1.0 - exp(-max(dist - 5.0, 0.0) * uFogDensity * 0.65), 0.0, 0.48);
   em = mix(em, uFogCool * 0.5, fogAmt);
-  fragColor = vec4(clamp(em, vec3(0.0), vec3(20.0)), alpha);
+  fragColor = vec4(safeHDR(em, 20.0), safeA(alpha));
 }
 `;
 
@@ -166,6 +186,16 @@ in vec3 vColor;
 
 out vec4 fragColor;
 
+// NaN/Inf-safe HDR output (zero magenta firefly pixels)
+vec3 safeHDR(vec3 c, float hi) {
+  return vec3(
+    (isnan(c.x) || isinf(c.x)) ? 0.0 : clamp(c.x, 0.0, hi),
+    (isnan(c.y) || isinf(c.y)) ? 0.0 : clamp(c.y, 0.0, hi),
+    (isnan(c.z) || isinf(c.z)) ? 0.0 : clamp(c.z, 0.0, hi)
+  );
+}
+float safeA(float a) { return (isnan(a) || isinf(a)) ? 0.0 : clamp(a, 0.0, 1.0); }
+
 void main() {
   if (uClipWater > 0.5 && vWorldPos.y < uWaterY - 0.04) discard;
   vec3 tex = texture(uMap, vUv).rgb;
@@ -174,6 +204,6 @@ void main() {
   float botFade = smoothstep(0.0, 0.06, vUv.y);
   float alpha = topFade * botFade;
   if (alpha < 0.01) discard;
-  fragColor = vec4(tex * vColor * uGain, alpha);
+  fragColor = vec4(safeHDR(tex * vColor * uGain, 24.0), safeA(alpha));
 }
 `;

@@ -530,42 +530,94 @@ export class ArchMeshBuilder {
     this.lightmapEnabled = prevLM;
   }
 
-  // Organic displaced mound with continuous top-projected UV2 chart (rubble embankments!)
+  // Smooth organic displaced silt/rubble mound with averaged per-vertex normals & continuous top-projected UV2 chart!
   addRubbleMound(cx, baseY, cz, rx, rz, height, seed = 1, col = [1, 1, 1], uvScale = 0.55) {
-    const rings = 5, segs = 16;
+    const rings = 9, segs = 28;
     const rng = mulberry32(seed);
-    const ringPts = [];
-    const ringUV = [];
+    const grid = [];
+    const uvGrid = [];
     for (let ir = 0; ir <= rings; ir++) {
       const f = ir / rings;
       const pts = [], uvs = [];
       for (let is = 0; is < segs; is++) {
         const ang = (is / segs) * Math.PI * 2;
-        const jit = ir === 0 ? 0 : (0.82 + 0.34 * Math.sin(ang * 3 + seed) * Math.cos(ang * 2 - seed * 0.7) + (rng() - 0.5) * 0.18);
+        const jit = ir === 0 ? 0 : (
+          0.84
+          + 0.22 * Math.sin(ang * 3 + seed) * Math.cos(ang * 2 - seed * 0.7)
+          + 0.09 * Math.sin(ang * 5 - seed * 1.3)
+          + (rng() - 0.5) * 0.06
+        );
         const rad = f * jit;
         const dx = Math.cos(ang) * rx * rad;
         const dz = Math.sin(ang) * rz * rad;
-        const profile = Math.pow(Math.max(0, 1 - f * f), 1.35);
-        const y = baseY + height * profile * (ir === rings ? 0 : 0.88 + 0.24 * rng());
+        const profile = Math.pow(Math.max(0, 1 - f * f), 1.45);
+        const lump = 1.0 + 0.12 * Math.sin(dx * 2.4 + seed) * Math.cos(dz * 2.7 - seed);
+        const y = baseY + height * profile * (ir === rings ? 0 : lump * (0.94 + 0.12 * rng()));
         pts.push([cx + dx, y, cz + dz]);
         uvs.push([clamp(0.5 + dx / (rx * 2.5), 0.02, 0.98), clamp(0.5 + dz / (rz * 2.5), 0.02, 0.98)]);
       }
-      ringPts.push(pts);
-      ringUV.push(uvs);
+      grid.push(pts);
+      uvGrid.push(uvs);
     }
+
+    // Emit shared indexed vertices & accumulate smooth area-weighted vertex normals!
     const startV = this.vCount;
+    const rowStride = segs;
+    const totalV = (rings + 1) * segs;
+    const nAcc = new Float32Array(totalV * 3);
     const lu = [], lv = [];
+    const [cr, cg, cb] = col;
+
+    for (let ir = 0; ir <= rings; ir++) {
+      for (let is = 0; is < segs; is++) {
+        const p = grid[ir][is];
+        const uv = uvGrid[ir][is];
+        this.addVertex(p[0], p[1], p[2], 0, 1, 0, (p[0] - cx) * uvScale, (p[2] - cz) * uvScale, cr, cg, cb);
+        lu.push(uv[0]);
+        lv.push(uv[1]);
+      }
+    }
+
+    const accumTri = (ia, ib, ic) => {
+      const pa = (startV + ia) * 3, pb = (startV + ib) * 3, pc = (startV + ic) * 3;
+      const ux = this.positions[pb] - this.positions[pa];
+      const uy = this.positions[pb + 1] - this.positions[pa + 1];
+      const uz = this.positions[pb + 2] - this.positions[pa + 2];
+      const vx = this.positions[pc] - this.positions[pa];
+      const vy = this.positions[pc + 1] - this.positions[pa + 1];
+      const vz = this.positions[pc + 2] - this.positions[pa + 2];
+      const nx = uy * vz - uz * vy;
+      const ny = uz * vx - ux * vz;
+      const nz = ux * vy - uy * vx;
+      for (const k of [ia, ib, ic]) {
+        nAcc[k * 3] += nx; nAcc[k * 3 + 1] += ny; nAcc[k * 3 + 2] += nz;
+      }
+      this.addTri(startV + ia, startV + ib, startV + ic);
+    };
+
     for (let ir = 0; ir < rings; ir++) {
       for (let is = 0; is < segs; is++) {
         const is2 = (is + 1) % segs;
-        this.addQuadPts(ringPts[ir][is], ringPts[ir][is2], ringPts[ir + 1][is2], ringPts[ir + 1][is], col, uvScale, false, false);
-        const u0 = ringUV[ir][is], u1 = ringUV[ir][is2], u2 = ringUV[ir + 1][is2], u3 = ringUV[ir + 1][is];
-        lu.push(u0[0], u1[0], u2[0], u3[0]);
-        lv.push(u0[1], u1[1], u2[1], u3[1]);
+        const a = ir * rowStride + is;
+        const b = ir * rowStride + is2;
+        const c = (ir + 1) * rowStride + is2;
+        const d = (ir + 1) * rowStride + is;
+        accumTri(a, b, c);
+        accumTri(a, c, d);
       }
     }
+
+    for (let k = 0; k < totalV; k++) {
+      const nx = nAcc[k * 3], ny = nAcc[k * 3 + 1], nz = nAcc[k * 3 + 2];
+      const len = Math.hypot(nx, ny, nz) || 1;
+      const vi = (startV + k) * 3;
+      this.normals[vi] = nx / len;
+      this.normals[vi + 1] = ny / len;
+      this.normals[vi + 2] = nz / len;
+    }
+
     if (this.lightmapEnabled) {
-      this.charts.push({ startV, count: rings * segs * 4, w: rx * 2.2, h: rz * 2.2, lu, lv });
+      this.charts.push({ startV, count: totalV, w: rx * 2.2, h: rz * 2.2, lu, lv });
     }
   }
 

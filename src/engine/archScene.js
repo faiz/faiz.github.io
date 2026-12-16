@@ -6,6 +6,7 @@
 // - Dynamic atmosphere particles (dust motes, club bokeh, London ash) + full GPU disposal on switch!
 
 import * as THREE from 'three';
+import { buildPiscineWorldData } from '../worlds/piscineLayout.js';
 import { buildMallWorldData } from '../worlds/mallLayout.js';
 import { buildClubWorldData } from '../worlds/clubLayout.js';
 import { buildLondonWorldData } from '../worlds/londonLayout.js';
@@ -65,32 +66,36 @@ function makeDummyTex() {
 function buildWorldParticles(worldId, shared) {
   const isClub = worldId === 'club';
   const isLondon = worldId === 'london';
-  const count = isClub ? 380 : 680;
+  const isPiscine = worldId === 'piscine';
+  const count = isPiscine ? 1850 : isClub ? 380 : 680;
   const pos = new Float32Array(count * 3);
   const seed = new Float32Array(count * 3);
 
-  const rx = isClub ? 15.5 : isLondon ? 11.5 : 16.5;
-  const rz = isClub ? 16.5 : isLondon ? 22.0 : 23.0;
-  const maxY = isClub ? 4.8 : isLondon ? 10.5 : 10.2;
+  const rx = isPiscine ? 10.6 : isClub ? 15.5 : isLondon ? 11.5 : 16.5;
+  const rz = isPiscine ? 21.5 : isClub ? 16.5 : isLondon ? 22.0 : 23.0;
+  const minY = isPiscine ? -1.1 : 0.30;
+  const maxY = isPiscine ? 11.2 : isClub ? 4.8 : isLondon ? 10.5 : 10.2;
 
   for (let i = 0; i < count; i++) {
     pos[i * 3] = (Math.random() * 2 - 1) * rx;
-    pos[i * 3 + 1] = 0.30 + Math.random() * maxY;
-    pos[i * 3 + 2] = (Math.random() * 2 - 1) * rz;
+    pos[i * 3 + 1] = minY + Math.random() * maxY;
+    pos[i * 3 + 2] = (Math.random() * 2 - 1) * rz + (isPiscine ? 3.5 : 0);
     seed[i * 3] = Math.random() * 6.283;
     seed[i * 3 + 1] = 0.5 + Math.random() * 1.4;
-    seed[i * 3 + 2] = 0.55 + Math.random() * 1.1;
+    seed[i * 3 + 2] = isPiscine ? (0.35 + Math.random() * 0.85) : (0.55 + Math.random() * 1.1);
   }
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setAttribute('aSeed', new THREE.BufferAttribute(seed, 3));
 
-  const pColor = isClub
-    ? new THREE.Vector3(1.4, 0.55, 0.92)
-    : isLondon
-      ? new THREE.Vector3(1.05, 0.62, 0.36)
-      : new THREE.Vector3(1.25, 0.95, 0.60);
+  const pColor = isPiscine
+    ? new THREE.Vector3(1.65, 1.18, 0.58)
+    : isClub
+      ? new THREE.Vector3(1.4, 0.55, 0.92)
+      : isLondon
+        ? new THREE.Vector3(1.05, 0.62, 0.36)
+        : new THREE.Vector3(1.25, 0.95, 0.60);
 
   const mat = new THREE.ShaderMaterial({
     glslVersion: THREE.GLSL3,
@@ -100,7 +105,10 @@ function buildWorldParticles(worldId, shared) {
     uniforms: {
       uTime: shared.uTime,
       uPartColor: { value: pColor },
-      uDriftUp: { value: isLondon ? 0.38 : 0.06 },
+      uDriftUp: { value: isLondon ? 0.38 : 0.04 },
+      uSunGate: { value: isPiscine ? 1.0 : 0.0 },
+      uShadowMap: shared.uShadowMap,
+      uShadowMatrix: shared.uShadowMatrix,
     },
     vertexShader: /* glsl */ `
       in vec3 aSeed;
@@ -108,33 +116,50 @@ function buildWorldParticles(worldId, shared) {
       uniform float uDriftUp;
       out float vAlpha;
       out float vTint;
+      out vec3 vWorldPos;
       void main() {
         vec3 p = position;
-        p.x += sin(uTime * 0.24 * aSeed.y + aSeed.x) * 0.65;
-        p.y += mod(uTime * uDriftUp * aSeed.y + aSeed.x, 4.0) * 0.24 + cos(uTime * 0.20 * aSeed.y + aSeed.x) * 0.32;
-        p.z += cos(uTime * 0.22 * aSeed.y - aSeed.x) * 0.65;
+        p.x += sin(uTime * 0.24 * aSeed.y + aSeed.x) * 0.55;
+        p.y += mod(uTime * uDriftUp * aSeed.y + aSeed.x, 4.0) * 0.22 + cos(uTime * 0.20 * aSeed.y + aSeed.x) * 0.28;
+        p.z += cos(uTime * 0.22 * aSeed.y - aSeed.x) * 0.55;
+        vWorldPos = p;
         vec4 mv = viewMatrix * vec4(p, 1.0);
         float dist = max(-mv.z, 0.5);
-        vAlpha = smoothstep(26.0, 4.0, dist) * smoothstep(0.6, 2.0, dist) * (0.45 + 0.55 * sin(uTime * 1.3 + aSeed.x * 3.0));
+        vAlpha = smoothstep(26.0, 3.0, dist) * smoothstep(0.45, 1.6, dist) * (0.45 + 0.55 * sin(uTime * 1.4 + aSeed.x * 3.0));
         vAlpha = max(vAlpha, 0.0);
         vTint = fract(aSeed.x * 1.73);
-        gl_PointSize = clamp((16.5 * aSeed.z) / dist, 1.2, 6.2);
+        gl_PointSize = clamp((14.0 * aSeed.z) / dist, 1.0, 4.8);
         gl_Position = projectionMatrix * mv;
       }
     `,
     fragmentShader: /* glsl */ `
       precision highp float;
       uniform vec3 uPartColor;
+      uniform float uSunGate;
+      uniform sampler2D uShadowMap;
+      uniform mat4 uShadowMatrix;
       in float vAlpha;
       in float vTint;
+      in vec3 vWorldPos;
       out vec4 fragColor;
       void main() {
         vec2 c = gl_PointCoord - 0.5;
         float d2 = dot(c, c);
         if (d2 > 0.25) discard;
-        float soft = exp(-d2 * 19.0);
-        vec3 col = mix(uPartColor, uPartColor.bgr * 0.7 + vec3(0.22), vTint * 0.30);
-        fragColor = vec4(col * 0.72, soft * vAlpha * 0.52);
+        float sunVis = 1.0;
+        if (uSunGate > 0.5) {
+          vec4 sc = uShadowMatrix * vec4(vWorldPos, 1.0);
+          vec3 proj = sc.xyz / sc.w * 0.5 + 0.5;
+          sunVis = 0.0;
+          if (proj.x > 0.004 && proj.x < 0.996 && proj.y > 0.004 && proj.y < 0.996 && proj.z < 0.999) {
+            float mapD = texture(uShadowMap, proj.xy).r;
+            sunVis = (proj.z - 0.0004 <= mapD) ? 1.0 : 0.0;
+          }
+          if (sunVis < 0.05) discard;
+        }
+        float soft = exp(-d2 * 22.0);
+        vec3 col = mix(uPartColor, vec3(1.45, 1.28, 0.94), vTint * 0.25);
+        fragColor = vec4(col * 0.82, soft * vAlpha * sunVis * 0.62);
       }
     `,
   });
@@ -146,6 +171,11 @@ function buildWorldParticles(worldId, shared) {
 }
 
 const WORLD_TEXTURE_SETS = {
+  piscine: {
+    base: './media/textures/piscine',
+    pbr: ['pool_tile', 'deck', 'plaster', 'wood', 'teal_tile', 'mud', 'mattress', 'mural', 'squatter_wall', 'cloth', 'cardboard', 'orb_pillar', 'rust_metal'],
+    cards: ['card_trees', 'card_ivy', 'decal_graffiti', 'signs'],
+  },
   mall: {
     base: './media/textures/mall',
     pbr: ['terrazzo', 'plaster', 'shutter', 'concrete', 'ceiling'],
@@ -164,9 +194,17 @@ const WORLD_TEXTURE_SETS = {
 };
 
 const WORLD_BUILDERS = {
+  piscine: buildPiscineWorldData,
   mall: buildMallWorldData,
   club: buildClubWorldData,
   london: buildLondonWorldData,
+};
+
+const WORLD_ATLAS_RES = {
+  piscine: 1024,
+  mall: 640,
+  club: 640,
+  london: 640,
 };
 
 export async function createArchScene(worldId, renderer, bakedGI, onProgress = () => {}) {
@@ -200,9 +238,10 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
 
   const jobs = [];
   for (const name of texSet.pbr) {
-    jobs.push(loadTex(`${texSet.base}/${name}_albedo.webp`, true, true).then((t) => { tex[`${name}_albedo`] = t; }));
-    jobs.push(loadTex(`${texSet.base}/${name}_normal.webp`, false, true).then((t) => { tex[`${name}_normal`] = t; }));
-    jobs.push(loadTex(`${texSet.base}/${name}_orm.webp`, false, true).then((t) => { tex[`${name}_orm`] = t; }));
+    const rep = name !== 'mural' && name !== 'squatter_wall';
+    jobs.push(loadTex(`${texSet.base}/${name}_albedo.webp`, true, rep).then((t) => { tex[`${name}_albedo`] = t; }));
+    jobs.push(loadTex(`${texSet.base}/${name}_normal.webp`, false, rep).then((t) => { tex[`${name}_normal`] = t; }));
+    jobs.push(loadTex(`${texSet.base}/${name}_orm.webp`, false, rep).then((t) => { tex[`${name}_orm`] = t; }));
   }
   for (const card of texSet.cards) {
     const rep = card === 'skyline';
@@ -212,7 +251,7 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
 
   onProgress('Constructing world architecture & UV2 maps', 0.78);
 
-  const data = buildFn(640);
+  const data = buildFn(WORLD_ATLAS_RES[worldId] || 640);
   const cfg = data.skyConfig;
   const scene = new THREE.Scene();
   const dummyTex = makeDummyTex();
@@ -224,7 +263,7 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
     uSunColor: { value: new THREE.Vector3(...cfg.sunColor) },
     uTime: { value: 0 },
     uGIMode: { value: 0 },
-    uGIBoost: { value: worldId === 'club' ? 2.05 : worldId === 'mall' ? 1.02 : 0.96 },
+    uGIBoost: { value: worldId === 'club' ? 2.05 : worldId === 'piscine' ? 0.96 : worldId === 'mall' ? 1.02 : 0.96 },
     uFlashlight: { value: 0.0 },
     uCamPos: { value: new THREE.Vector3() },
     uCamDir: { value: new THREE.Vector3(0, 0, -1) },
@@ -247,6 +286,7 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
     uShadowMatrix: { value: new THREE.Matrix4() },
     uShadowTexelSize: { value: new THREE.Vector2(1 / 2048, 1 / 2048) },
     uPlanarRefl: { value: dummyTex },
+    uReflVP: { value: new THREE.Matrix4() },
     uClipWater: { value: 0.0 },
   };
 
@@ -282,6 +322,24 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
 
   // Material profiles (strictly <= 10 samplers!)
   const matProfiles = {
+    // Piscine des Ormes (1930s French Municipal Bathhouse)
+    pool_tile:       { tex: 'pool_tile',     rough: 0.34, metal: 0.0,  normalScale: 0.78, wetEdge: 0.78, weathering: 0.80 },
+    deck:            { tex: 'deck',          rough: 0.74, metal: 0.0,  normalScale: 0.66, wetEdge: 0.62, weathering: 0.82 },
+    piscine_plaster: { tex: 'plaster',       rough: 0.90, metal: 0.0,  normalScale: 0.78, weathering: 0.88 },
+    wood:            { tex: 'wood',          rough: 0.72, metal: 0.0,  normalScale: 0.85, weathering: 0.44, doubleSide: true },
+    teal_tile:       { tex: 'teal_tile',     rough: 0.24, metal: 0.04, normalScale: 0.85, wetEdge: 0.36, weathering: 0.54 },
+    mud:             { tex: 'mud',           rough: 0.84, metal: 0.0,  normalScale: 1.35, wetEdge: 0.88, weathering: 0.48 },
+    mattress:        { tex: 'mattress',      rough: 0.92, metal: 0.0,  normalScale: 0.68, weathering: 0.18 },
+    mural:           { tex: 'mural',         rough: 0.88, metal: 0.0,  normalScale: 0.58, weathering: 0.36 },
+    squatter_wall:   { tex: 'squatter_wall', rough: 0.72, metal: 0.10, normalScale: 0.52, weathering: 0.18 },
+    iron:            { tex: null,            rough: 0.46, metal: 0.80, normalScale: 0.45, weathering: 0.58, doubleSide: true },
+    chrome:          { tex: null,            rough: 0.22, metal: 0.92, normalScale: 0.35, weathering: 0.38 },
+    cloth:           { tex: 'cloth',         rough: 0.94, metal: 0.0,  normalScale: 1.25, weathering: 0.38, doubleSide: true },
+    cardboard:       { tex: 'cardboard',     rough: 0.88, metal: 0.0,  normalScale: 1.10, weathering: 0.34, doubleSide: true },
+    orb_pillar:      { tex: 'orb_pillar',    rough: 0.88, metal: 0.0,  normalScale: 1.22, weathering: 0.72 },
+    rust_metal:      { tex: 'rust_metal',    rough: 0.58, metal: 0.36, normalScale: 1.15, weathering: 0.40, doubleSide: true },
+    clutter:         { tex: null,            rough: 0.86, metal: 0.04, normalScale: 0.45, weathering: 0.50, doubleSide: true },
+    piscine_glass:   { tex: null,            rough: 0.22, metal: 0.12, normalScale: 0.25, weathering: 0.26, doubleSide: true },
     // Mall
     terrazzo:   { tex: 'terrazzo',   rough: 0.42, metal: 0.0,  normalScale: 1.05, wetEdge: 0.65, weathering: 0.65 },
     plaster:    { tex: 'plaster',    rough: 0.88, metal: 0.0,  normalScale: 1.35, weathering: 0.82 },
@@ -319,10 +377,11 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
     if (!bucket.arrays.indices.length) continue;
     const geo = arraysToGeo(bucket.arrays);
 
-    // A. Botanical Alpha-Tested Foliage (Mall Palms & Cascading Ivy Vines!)
+    // A. Botanical Alpha-Tested Foliage (Mall Palms, Piscine Exterior Elm Trees & Cascading Ivy Vines!)
     if (bucket.foliage) {
       const cardTex = tex[bucket.foliageCard || 'card_palm'] || dummyTex;
       const isIvy = bucket.foliageCard === 'card_ivy';
+      const isTrees = bucket.foliageCard === 'card_trees';
       const mat = new THREE.ShaderMaterial({
         glslVersion: THREE.GLSL3,
         side: THREE.DoubleSide,
@@ -330,12 +389,12 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
         uniforms: {
           ...shared,
           uMap: { value: cardTex },
-          uAlphaCutoff: { value: isIvy ? 0.38 : 0.34 },
-          uTranslucency: { value: isIvy ? 0.42 : 0.52 },
-          uSssTint: { value: new THREE.Vector3(0.88, 1.25, 0.44) },
-          uRoughness: { value: 0.44 },
-          uWindAmp: { value: isIvy ? 0.018 : 0.025 },
-          uWindFreq: { value: 0.75 },
+          uAlphaCutoff: { value: isTrees ? 0.44 : isIvy ? 0.42 : 0.34 },
+          uTranslucency: { value: isTrees ? 0.62 : isIvy ? 0.55 : 0.52 },
+          uSssTint: { value: isTrees ? new THREE.Vector3(1.08, 1.02, 0.72) : new THREE.Vector3(0.88, 1.25, 0.44) },
+          uRoughness: { value: isTrees ? 0.38 : 0.44 },
+          uWindAmp: { value: isTrees ? 0.025 : isIvy ? 0.015 : 0.025 },
+          uWindFreq: { value: isTrees ? 0.58 : 0.75 },
           uHanging: { value: isIvy ? 1.0 : 0.0 },
           uButterfly: { value: 0.0 },
         },
@@ -348,9 +407,9 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
         uniforms: {
           uTime: shared.uTime,
           uMap: { value: cardTex },
-          uAlphaCutoff: { value: isIvy ? 0.38 : 0.34 },
-          uWindAmp: { value: isIvy ? 0.018 : 0.025 },
-          uWindFreq: { value: 0.75 },
+          uAlphaCutoff: { value: isTrees ? 0.28 : isIvy ? 0.38 : 0.34 },
+          uWindAmp: { value: isTrees ? 0.032 : isIvy ? 0.018 : 0.025 },
+          uWindFreq: { value: isTrees ? 0.62 : 0.75 },
           uHanging: { value: isIvy ? 1.0 : 0.0 },
         },
         vertexShader: FOLIAGE_DEPTH_VERT,
@@ -554,12 +613,15 @@ export async function createArchScene(worldId, renderer, bakedGI, onProgress = (
       uShadowMap: shared.uShadowMap,
       uShadowMatrix: shared.uShadowMatrix,
       uPlanarRefl: shared.uPlanarRefl,
+      uReflVP: shared.uReflVP,
       uMirrorMode: { value: data.isMirrorFloor ? 1.0 : 0.0 },
-      uReflStrength: { value: data.isMirrorFloor ? 0.94 : worldId === 'london' ? 0.92 : 0.92 },
+      uReflStrength: { value: data.isMirrorFloor ? 0.94 : worldId === 'piscine' ? 0.98 : 0.92 },
       uWaterTint: {
-        value: worldId === 'london'
-          ? new THREE.Vector3(0.012, 0.015, 0.020)
-          : new THREE.Vector3(0.009, 0.022, 0.024),
+        value: worldId === 'piscine'
+          ? new THREE.Vector3(0.008, 0.015, 0.016)
+          : worldId === 'london'
+            ? new THREE.Vector3(0.012, 0.015, 0.020)
+            : new THREE.Vector3(0.009, 0.022, 0.024),
       },
     },
     vertexShader: REFLECT_VERT,

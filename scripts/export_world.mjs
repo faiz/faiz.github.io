@@ -6,25 +6,33 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import sharp from 'sharp';
+import { buildPiscineWorldData } from '../src/worlds/piscineLayout.js';
 import { buildMallWorldData } from '../src/worlds/mallLayout.js';
 import { buildClubWorldData } from '../src/worlds/clubLayout.js';
 import { buildLondonWorldData } from '../src/worlds/londonLayout.js';
 
 const BUILDERS = {
+  piscine: buildPiscineWorldData,
   mall: buildMallWorldData,
   club: buildClubWorldData,
   london: buildLondonWorldData,
 };
 
-const LIGHTMAP_RES = 640; // 640x640 per-surface UV2 HDR lightmap + ray-traced crevice AO (~4.9 MB raw, ~2.2 MB gzip)
+const WORLD_LM_RES = {
+  piscine: 1024, // 1024x1024 per-surface UV2 HDR lightmap + ray-traced crevice AO (~10-12 tex/m!)
+  mall: 640,
+  club: 640,
+  london: 640,
+};
 const SCRATCH_DIR = '/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/6eae2cac-7b39-4693-b557-9f5545ec4125/scratch/bake_previews';
 
 async function bakeWorld(id) {
   const buildFn = BUILDERS[id];
   if (!buildFn) throw new Error(`Unknown world: ${id}`);
+  const lightmapRes = WORLD_LM_RES[id] || 640;
 
   const t0 = Date.now();
-  const data = buildFn(LIGHTMAP_RES);
+  const data = buildFn(lightmapRes);
   const env = data.bakeEnv;
 
   const triChunks = [];
@@ -106,7 +114,7 @@ async function bakeWorld(id) {
 
   wU32(0x53594c33); // 'SYL3'
   wU32(totalTris);
-  wU32(LIGHTMAP_RES);
+  wU32(lightmapRes);
   wU32(env.probeDims[0]);
   wU32(env.probeDims[1]);
   wU32(env.probeDims[2]);

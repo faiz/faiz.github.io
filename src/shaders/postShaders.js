@@ -32,6 +32,16 @@ uniform float uSkyScale;
 in vec3 vDir;
 out vec4 fragColor;
 
+// NaN/Inf-safe HDR output (zero magenta firefly pixels)
+vec3 safeHDR(vec3 c, float hi) {
+  return vec3(
+    (isnan(c.x) || isinf(c.x)) ? 0.0 : clamp(c.x, 0.0, hi),
+    (isnan(c.y) || isinf(c.y)) ? 0.0 : clamp(c.y, 0.0, hi),
+    (isnan(c.z) || isinf(c.z)) ? 0.0 : clamp(c.z, 0.0, hi)
+  );
+}
+float safeA(float a) { return (isnan(a) || isinf(a)) ? 0.0 : clamp(a, 0.0, 1.0); }
+
 void main() {
   vec3 dir = normalize(vDir);
   float up = clamp(dir.y, 0.0, 1.0);
@@ -39,8 +49,13 @@ void main() {
   vec3 sky = mix(uSkyZenith, uSkyHorizon, horiz);
 
   float sunCos = max(1e-4, dot(dir, uSunDir));
-  float mie = pow(sunCos, 6.0) * 1.15 + pow(sunCos, 44.0) * 2.9;
+  // Intense golden-white forward Mie glow so sun-facing arched windows blaze
+  float mie = pow(sunCos, 3.0) * 1.65 + pow(sunCos, 16.0) * 3.8 + pow(sunCos, 44.0) * 2.9;
   sky += uSkyMie * mie;
+  // Below the horizon fade to dark earth: nothing under the horizon ever bleeds cream-white
+  if (dir.y < 0.0) {
+    sky = mix(sky, mix(uSkyHorizon * 0.14, vec3(0.015, 0.014, 0.016), smoothstep(0.0, -0.14, dir.y)), smoothstep(0.0, -0.04, dir.y));
+  }
 
   if (dir.y > 0.03) {
     vec2 cloudUv = dir.xz / (dir.y + 0.16) * 1.5;
@@ -54,7 +69,7 @@ void main() {
   float sunDisc = smoothstep(0.9983, 0.9994, sunCos);
   sky += uSunDiscColor * sunDisc;
 
-  fragColor = vec4(sky * uSkyScale, 1.0);
+  fragColor = vec4(safeHDR(sky * uSkyScale, 24.0), 1.0);
 }
 `;
 
@@ -120,23 +135,31 @@ void main() {
   vec3 worldEnd = (uInvView * viewPos).xyz;
 
   vec3 rayVec = worldEnd - uCamPos;
-  float maxDist = min(length(rayVec), 42.0);
+  float maxDist = min(length(rayVec), 34.0);
   vec3 rayDir = rayVec / max(length(rayVec), 0.0001);
 
   float cosTheta = dot(rayDir, uSunDir);
-  // Strong anisotropic forward scatter + subtle side-scatter so diagonal skylight/arch shafts pop even at 60-90 deg!
-  float phase = mix(hgPhase(cosTheta, 0.76) * 1.15, hgPhase(cosTheta, 0.18) * 1.45, 0.24);
+  // v9: near-pure forward Mie (HG g = 0.78, peak clamped <= 0.78) with only a 3% isotropic share:
+  // shafts stay directional with genuinely DARK gaps between the window piers (no uniform haze sheet).
+  float phase = mix(min(hgPhase(cosTheta, 0.78), 0.78) * 1.05, hgPhase(cosTheta, 0.18) * 0.75, 0.03);
 
-  float jitter = ign(gl_FragCoord.xy + fract(uTime * 7.13) * 17.0);
-  int steps = max(uSteps, 10);
-  float stepLen = maxDist / float(steps);
+  // Static low-discrepancy jitter (no frame flicker); the separable blur reconstructs it smoothly
+  float jitter = ign(gl_FragCoord.xy);
+  float jitter2 = ign(gl_FragCoord.yx * 1.37 + 11.0);
+  int steps = clamp(uSteps, 10, 48);
+  // Per-pixel stepLen jitter decorrelates banding so thin mullion gaps carve individual light streaks
+  float stepScale = 0.94 + 0.12 * jitter2;
+  float invSteps = 1.0 / float(steps);
 
   float scatter = 0.0;
   float transmittance = 1.0;
 
-  for (int i = 0; i < 40; i++) {
+  for (int i = 0; i < 48; i++) {
     if (i >= steps) break;
-    float t = (float(i) + jitter) * stepLen;
+    // Mildly front-loaded distribution (x^1.35): denser samples near the camera where shafts read sharpest
+    float x = clamp((float(i) + jitter) * invSteps * stepScale, 0.0, 1.0);
+    float t = maxDist * pow(x, 1.35);
+    float stepLen = maxDist * 1.35 * pow(max(x, 0.02), 0.35) * invSteps * stepScale;
     vec3 p = uCamPos + rayDir * t;
 
     vec4 sc = uShadowMatrix * vec4(p, 1.0);
@@ -144,20 +167,40 @@ void main() {
     float lit = 0.0;
     if (proj.x > 0.002 && proj.x < 0.998 && proj.y > 0.002 && proj.y < 0.998 && proj.z < 0.999) {
       float mapDepth = texture(uShadowMap, proj.xy).r;
-      lit = (proj.z - 0.00045 <= mapDepth) ? 1.0 : 0.0;
+      lit = (proj.z - 0.00025 <= mapDepth) ? 1.0 : 0.0;
     }
 
-    if (lit > 0.01) {
-      float heightFog = exp(-max(p.y + 0.1, 0.0) * 0.12);
-      float wisp = 0.45 + 0.80 * noise3(p * 0.26 + vec3(uTime * 0.035, -uTime * 0.018, uTime * 0.025));
-      float density = (0.0055 + 0.0105 * heightFog) * wisp;
-      scatter += transmittance * density * stepLen * lit;
+    // Strict 0.0 scatter in shadow: dark corners stay pitch-crisp, only sunlit air glows golden
+    if (lit > 0.5) {
+      // Sharp upward decay + ceiling cut-off: the dark timber vault & trusses never glow beige
+      float heightFog = exp(-max(p.y - 1.0, 0.0) * 0.28);
+      float ceilFade = 1.0 - smoothstep(8.2, 11.4, p.y);
+      // v9: near-camera clarity pushed to 3.2..8.8 m -> no blurry near-camera wedge at frame edges
+      // (balcony left edge), near basin water stays pitch dark; mid/far shafts carry the look.
+      float nearFade = smoothstep(3.2, 8.8, t);
+      // Floor-hugging dusty mist (pool basin & concrete floors), ~0.55x
+      float floorMist = exp(-max(p.y + 0.35, 0.0) * 1.15) * 0.36;
+      // 3D turbulent dusty air wisps (2 octaves, slowly drifting)
+      vec3 wp = p * 0.26 + vec3(uTime * 0.035, -uTime * 0.018, uTime * 0.025);
+      float turb = noise3(wp) * 0.65 + noise3(wp * 2.7 + vec3(5.1, 1.3, 7.7)) * 0.35;
+      float wisp = 0.24 + 1.10 * smoothstep(0.18, 0.86, turb);
+      // Broad, gentle vertical gradient instead of a world-Y step: low sunken-basin air is thinner
+      // (0.32x at -1.8 m) and ramps continuously to full density by 3.6 m -> no horizontal fog shelf.
+      float lowAtten = mix(0.32, 1.0, smoothstep(-1.8, 3.6, p.y));
+      // v9: base density ~0.55x of v8 (no uniform fog sheet); v10: x1.28 so separated shafts pop
+      float density = 1.28 * (0.00028 + 0.0029 * heightFog + 0.0026 * floorMist) * wisp * ceilFade * nearFade * lowAtten;
+      scatter += transmittance * density * stepLen;
       transmittance *= exp(-density * stepLen * 0.42);
     }
   }
 
-  scatter = min(scatter, 0.92);
+  scatter = min(scatter, 0.44);
   vec3 shaftCol = uSunColor * uVolColor * scatter * phase * uIntensity;
+  shaftCol = vec3(
+    (isnan(shaftCol.x) || isinf(shaftCol.x)) ? 0.0 : clamp(shaftCol.x, 0.0, 24.0),
+    (isnan(shaftCol.y) || isinf(shaftCol.y)) ? 0.0 : clamp(shaftCol.y, 0.0, 24.0),
+    (isnan(shaftCol.z) || isinf(shaftCol.z)) ? 0.0 : clamp(shaftCol.z, 0.0, 24.0)
+  );
   fragColor = vec4(shaftCol, 1.0);
 }
 `;
@@ -184,19 +227,117 @@ vec3 thresh(vec3 raw) {
   vec3 c = sanitizeHDR(raw);
   if (uThreshold <= 0.0) return c;
   float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  float soft = smoothstep(uThreshold * 0.75, uThreshold * 1.55, l);
-  return min(c, vec3(7.0)) * soft * 0.48;
+  // Soft quadratic knee: sunlit arched windows & roof holes bloom smoothly into adjacent dark mullions
+  float soft = smoothstep(uThreshold * 0.70, uThreshold * 1.60, l);
+  // Karis-style luminance weighting tames single-pixel specular fireflies (no sparkly bloom flicker)
+  float karis = 1.0 / (1.0 + max(l - uThreshold * 2.5, 0.0) * 0.12);
+  return min(c, vec3(7.0)) * soft * karis * 0.50;
 }
 
 void main() {
   const float weights[5] = float[](0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216);
   vec3 result = thresh(texture(tInput, vUv).rgb) * weights[0];
   for (int i = 1; i < 5; i++) {
-    vec2 off = uDirection * float(i) * 1.85;
+    vec2 off = uDirection * float(i) * 1.15;
     result += thresh(texture(tInput, vUv + off).rgb) * weights[i];
     result += thresh(texture(tInput, vUv - off).rgb) * weights[i];
   }
   fragColor = vec4(result, 1.0);
+}
+`;
+
+// Physically-based mip-pyramid bloom (Jimenez / COD:AW style):
+// BLOOM_DOWN_FRAG: 13-tap energy-conserving downsample; first pass applies a smooth quadratic-knee
+//                  threshold + Karis partial averaging (kills firefly sparkle bloom). 1 sampler.
+// BLOOM_UP_FRAG:   9-tap tent upsample of the coarser level, added onto the finer level. 2 samplers.
+export const BLOOM_DOWN_FRAG = /* glsl */ `
+precision highp float;
+uniform sampler2D tInput;
+uniform vec2 uTexel;      // source texel size
+uniform float uThreshold; // > 0 only on the first (prefilter) pass
+
+in vec2 vUv;
+out vec4 fragColor;
+
+const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+
+vec3 tap(vec2 o) {
+  vec3 c = texture(tInput, vUv + o * uTexel).rgb;
+  return vec3(
+    (isnan(c.x) || isinf(c.x)) ? 0.0 : clamp(c.x, 0.0, 24.0),
+    (isnan(c.y) || isinf(c.y)) ? 0.0 : clamp(c.y, 0.0, 24.0),
+    (isnan(c.z) || isinf(c.z)) ? 0.0 : clamp(c.z, 0.0, 24.0)
+  );
+}
+
+vec3 prefilter(vec3 c) {
+  float br = max(c.r, max(c.g, c.b));
+  float knee = uThreshold * 0.5;
+  float rq = clamp(br - uThreshold + knee, 0.0, 2.0 * knee);
+  rq = rq * rq / (4.0 * knee + 1e-5);
+  float w = max(rq, br - uThreshold) / max(br, 1e-5);
+  return c * w;
+}
+
+void main() {
+  vec3 a = tap(vec2(-2.0, -2.0)), b = tap(vec2(0.0, -2.0)), c = tap(vec2(2.0, -2.0));
+  vec3 d = tap(vec2(-1.0, -1.0)), e = tap(vec2(1.0, -1.0));
+  vec3 f = tap(vec2(-2.0, 0.0)), g = tap(vec2(0.0, 0.0)), h = tap(vec2(2.0, 0.0));
+  vec3 i = tap(vec2(-1.0, 1.0)), j = tap(vec2(1.0, 1.0));
+  vec3 k = tap(vec2(-2.0, 2.0)), l = tap(vec2(0.0, 2.0)), m = tap(vec2(2.0, 2.0));
+
+  vec3 g0 = (d + e + i + j) * 0.25;
+  vec3 g1 = (a + b + f + g) * 0.25;
+  vec3 g2 = (b + c + g + h) * 0.25;
+  vec3 g3 = (f + g + k + l) * 0.25;
+  vec3 g4 = (g + h + l + m) * 0.25;
+
+  vec3 result;
+  if (uThreshold > 0.0) {
+    g0 = prefilter(g0); g1 = prefilter(g1); g2 = prefilter(g2); g3 = prefilter(g3); g4 = prefilter(g4);
+    // Karis partial average: each group weighted by 1/(1+luma) -> no single-pixel firefly blooms
+    float w0 = 0.5   / (1.0 + dot(g0, LW));
+    float w1 = 0.125 / (1.0 + dot(g1, LW));
+    float w2 = 0.125 / (1.0 + dot(g2, LW));
+    float w3 = 0.125 / (1.0 + dot(g3, LW));
+    float w4 = 0.125 / (1.0 + dot(g4, LW));
+    result = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
+  } else {
+    result = g0 * 0.5 + (g1 + g2 + g3 + g4) * 0.125;
+  }
+  fragColor = vec4(result, 1.0);
+}
+`;
+
+export const BLOOM_UP_FRAG = /* glsl */ `
+precision highp float;
+uniform sampler2D tInput;  // coarser level (already accumulated)
+uniform sampler2D tBase;   // finer level (downsample chain)
+uniform vec2 uTexel;       // coarser-level texel size
+uniform float uRadius;     // tent radius in coarse texels
+uniform float uUpWeight;   // energy-normalised blend weight of the upsampled coarse contribution
+
+in vec2 vUv;
+out vec4 fragColor;
+
+vec3 tap(vec2 o) {
+  return max(texture(tInput, vUv + o * uTexel * uRadius).rgb, vec3(0.0));
+}
+
+void main() {
+  vec3 up = tap(vec2(0.0)) * 4.0
+          + (tap(vec2(-1.0, 0.0)) + tap(vec2(1.0, 0.0)) + tap(vec2(0.0, -1.0)) + tap(vec2(0.0, 1.0))) * 2.0
+          + (tap(vec2(-1.0, -1.0)) + tap(vec2(1.0, -1.0)) + tap(vec2(-1.0, 1.0)) + tap(vec2(1.0, 1.0)));
+  up *= 1.0 / 16.0;
+  vec3 base = max(texture(tBase, vUv).rgb, vec3(0.0));
+  // Energy-normalised: U0 = .5 L0 + .25 L1 + .125 L2 + .125 L3 -> smooth exponential tail, 1x energy
+  vec3 outC = mix(base, up, uUpWeight);
+  outC = vec3(
+    (isnan(outC.x) || isinf(outC.x)) ? 0.0 : min(outC.x, 64.0),
+    (isnan(outC.y) || isinf(outC.y)) ? 0.0 : min(outC.y, 64.0),
+    (isnan(outC.z) || isinf(outC.z)) ? 0.0 : min(outC.z, 64.0)
+  );
+  fragColor = vec4(outC, 1.0);
 }
 `;
 
@@ -260,16 +401,28 @@ vec3 agxTonemap(vec3 val, float contrastBoost) {
   val = agx_mat_inv * val;
 
   val = clamp(val, 0.0, 1.0);
-  // Filmic punchy contrast: deep velvety chiaroscuro shadows + blazing warm sunlit highlights!
-  val = pow(val, vec3(1.16 + contrastBoost * 0.14));
+  float cb1 = clamp(contrastBoost, 0.0, 1.0);
+  // v10 black-point toe crush (soft, kink-free): ~(val - 0.003) for mids, quadratic roll to 0 below ~0.004
+  // so deep shadows land near sRGB 5..12 instead of lifted sepia grey. Pure black stays exactly 0.
+  const float TOE = 0.0030;
+  vec3 crushed = (val * val) / (val + vec3(TOE)) * (1.0 + TOE);
+  val = mix(val, crushed, cb1);
+  // Steeper filmic contrast
+  val = pow(val, vec3(1.13 + contrastBoost * 0.10));
   float luma = dot(val, vec3(0.2126, 0.7152, 0.0722));
-  val = mix(vec3(luma), val, 1.22);
+  val = mix(vec3(luma), val, 1.20);
 
-  // Subtle photographic shadow cool-slate / highlight warm-amber split-tone (Afterlight cinema look!)
-  float shMask = pow(clamp(1.0 - luma * 2.2, 0.0, 1.0), 1.6);
-  float hiMask = pow(clamp((luma - 0.35) * 1.5, 0.0, 1.0), 1.4);
-  val *= mix(vec3(1.0), vec3(0.92, 0.97, 1.06), shMask * 0.42 * contrastBoost);
-  val *= mix(vec3(1.0), vec3(1.04, 1.01, 0.95), hiMask * 0.30 * contrastBoost);
+  // Neutral-cool white balance (~ -300 K) over the shadow..midtone range: kills the global sepia cast
+  float midMask = 1.0 - smoothstep(0.30, 0.75, luma);
+  val *= mix(vec3(1.0), vec3(0.95, 0.98, 1.05), midMask * cb1);
+  // Complementary split-tone: shadows (luma < 0.35) cool teal-slate/blue (R -0.025, B +0.020 relative,
+  // purely multiplicative -> black is never lifted); sunlit highlights (luma > 0.38) fiery warm orange-amber.
+  float shMask = 1.0 - smoothstep(0.04, 0.35, luma);
+  float deepMask = 1.0 - smoothstep(0.0, 0.06, luma);
+  val *= mix(vec3(1.0), vec3(0.975, 1.0, 1.020), shMask * cb1);
+  val *= mix(vec3(1.0), vec3(0.90, 0.98, 1.10), deepMask * 0.45 * cb1);
+  float hiWarm = smoothstep(0.38, 0.85, luma) * cb1;
+  val *= mix(vec3(1.0), vec3(1.08, 0.98, 0.86), hiWarm);
   return clamp(val, 0.0, 1.0);
 }
 
@@ -279,44 +432,78 @@ float filmHash(vec2 p) {
   return fract((p3.x + p3.y) * p3.z);
 }
 
+// Luminance-only unsharp detail in a compressed (Reinhard) domain: halo-free on HDR edges
+vec3 microSharpen(vec3 hdr, vec2 uv, vec2 texel, float amount) {
+  const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+  float lc = dot(hdr, LW);
+  float ln = dot(sanitizeHDR(texture(tScene, uv + vec2(texel.x, 0.0)).rgb), LW)
+           + dot(sanitizeHDR(texture(tScene, uv - vec2(texel.x, 0.0)).rgb), LW)
+           + dot(sanitizeHDR(texture(tScene, uv + vec2(0.0, texel.y)).rgb), LW)
+           + dot(sanitizeHDR(texture(tScene, uv - vec2(0.0, texel.y)).rgb), LW);
+  ln *= 0.25;
+  float cc = lc / (1.0 + lc);
+  float cn = ln / (1.0 + ln);
+  float cs = clamp(cc + amount * (cc - cn), 0.0, 0.995);
+  float ls = cs / (1.0 - cs);
+  float ratio = clamp(ls / max(lc, 1e-5), 0.85, 1.18);
+  return lc > 1e-5 ? hdr * ratio : hdr;
+}
+
 void main() {
   vec2 centered = vUv - 0.5;
   float r2 = dot(centered, centered);
 
-  vec2 caOff = centered * r2 * 0.0016 * uBodyCamLens;
+  // Whisper chromatic aberration only at the extreme corners of the body-cam lens
+  // 0 across the central 50% of the frame, <= ~0.9 px at the extreme corners
+  float caMask = smoothstep(0.0625, 0.50, r2);
+  vec2 caOff = centered * caMask * 0.0021 * uBodyCamLens;
   vec3 hdr;
-  hdr.r = texture(tScene, vUv + caOff).r;
+  hdr.r = texture(tScene, clamp(vUv + caOff, vec2(0.001), vec2(0.999))).r;
   hdr.g = texture(tScene, vUv).g;
-  hdr.b = texture(tScene, vUv - caOff).b;
+  hdr.b = texture(tScene, clamp(vUv - caOff, vec2(0.001), vec2(0.999))).b;
   hdr = sanitizeHDR(hdr);
+
+  // Crisp photographic micro-contrast (4-tap luminance unsharp) right before AgX: concrete grit & brick
+  vec2 texel = 1.0 / vec2(textureSize(tScene, 0));
+  hdr = microSharpen(hdr, vUv, texel, 0.06);
 
   // Apply real-time depth-reconstructed GTAO + Screen-Space Sun Contact Shadows!
   // Luminance-aware: deepens shadowed crevices & contact points dramatically without dimming glowing neon/sky!
   vec3 ssaoSample = texture(tSSAO, vUv).rgb;
-  float gtao = clamp(ssaoSample.r, 0.15, 1.0);
-  float contactSh = clamp(ssaoSample.g, 0.30, 1.0);
+  float gtao = clamp(ssaoSample.r, 0.08, 1.0);
+  float contactSh = clamp(ssaoSample.g, 0.14, 1.0);
   float linZ = ssaoSample.b;
   if (linZ < 75.0 && uSSAOStrength > 0.01) {
     float hdrLum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
     // Protect blazing HDR emissives / specular hotspots from AO darkening
     float emProtect = smoothstep(1.2, 4.2, hdrLum);
     float occFactor = mix(1.0, gtao, uSSAOStrength * (1.0 - emProtect * 0.82));
-    float csFactor = mix(1.0, contactSh, uSSAOStrength * 0.78 * (1.0 - emProtect * 0.65));
+    // v9: contact shadows mostly ignore emissive protection -> sunlit floor debris still locks to the floor
+    float csFactor = mix(1.0, contactSh, min(uSSAOStrength * 0.95, 1.0) * (1.0 - emProtect * 0.25));
     // Colored multi-bounce AO prevents muddy grey-black occlusion by saturating deep shadows slightly!
     vec3 colAO = mix(hdr * 0.55 + vec3(0.002), vec3(1.0), occFactor);
     hdr *= mix(vec3(occFactor), colAO, 0.35) * csFactor;
   }
 
   vec3 vol = sanitizeHDR(texture(tVolumetric, vUv).rgb);
+  // Mip-pyramid bloom (4 levels, energy-conserving upsample): smooth exponential falloff around only the
+  // hottest sun-blasted window pixels, subtle warm-ivory lens glare, zero hard-edged halo rings.
   vec3 bloom = sanitizeHDR(texture(tBloom, vUv).rgb);
-  hdr += vol + bloom * 0.28;
+  hdr += vol + bloom * vec3(1.04, 0.98, 0.90) * 0.14;
 
   vec3 ldr = agxTonemap(hdr * uExposure, uContrastBoost);
 
-  float vig = 1.0 - smoothstep(0.16, 0.78, r2) * (0.28 + 0.18 * uBodyCamLens);
+  // Organic body-cam vignette: aspect-aware ellipse with slow optical breathing irregularity
+  vec2 vc = centered * vec2(1.0, 0.86);
+  float vr2 = dot(vc, vc);
+  float wobble = 1.0 + 0.06 * sin(atan(vc.y, vc.x) * 3.0 + 1.7) * smoothstep(0.08, 0.30, vr2);
+  float vig = 1.0 - smoothstep(0.12, 0.78, vr2 * wobble) * (0.414 + 0.253 * uBodyCamLens);
   ldr *= vig;
 
-  float grain = (filmHash(gl_FragCoord.xy + fract(uTime * 11.7) * 512.0) - 0.5) * 0.024 * uBodyCamLens;
+  // Fine photographic film grain, strongest in midtones (invisible in clipped highlights & crushed blacks)
+  float gl = dot(ldr, vec3(0.2126, 0.7152, 0.0722));
+  float grainAmp = 0.005 * uBodyCamLens * (0.35 + 2.6 * gl * (1.0 - gl));
+  float grain = (filmHash(gl_FragCoord.xy + fract(uTime * 11.7) * 512.0) - 0.5) * grainAmp;
   ldr = clamp(ldr + grain, 0.0, 1.0);
 
   vec3 srgb = pow(ldr, vec3(1.0 / 2.2));

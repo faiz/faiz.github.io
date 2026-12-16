@@ -251,7 +251,9 @@ export class BodyCamController {
     this.pos.set(v.pos[0], startY, v.pos[1]);
     this.vel.set(0, 0, 0);
 
-    const eyeY = startY + this.eyeHeightStand;
+    this.vistaEyeH = v.eyeH !== undefined ? v.eyeH : this.eyeHeightStand;
+    this.currentEyeH = this.vistaEyeH;
+    const eyeY = startY + this.currentEyeH;
     const dx = v.lookAt[0] - v.pos[0];
     const dy = v.lookAt[1] - eyeY;
     const dz = v.lookAt[2] - v.pos[1];
@@ -343,10 +345,11 @@ export class BodyCamController {
     this.pos.z = nextZ;
     this.pos.y = lerp(this.pos.y, ground.y, 1.0 - Math.exp(-stepDt * 14.0));
 
-    const targetEye = crouching ? this.eyeHeightCrouch : this.eyeHeightStand;
+    const speed = Math.hypot(this.vel.x, this.vel.z);
+    if (speed > 0.25) this.vistaEyeH = this.eyeHeightStand;
+    const targetEye = crouching ? this.eyeHeightCrouch : (this.vistaEyeH ?? this.eyeHeightStand);
     this.currentEyeH = lerp(this.currentEyeH, targetEye, 1.0 - Math.exp(-stepDt * 10.0));
 
-    const speed = Math.hypot(this.vel.x, this.vel.z);
     const moveFactor = clamp(speed / 2.6, 0, 1.35);
     if (speed > 0.25) {
       const cadence = brisk ? 9.6 : crouching ? 5.6 : 7.4;
